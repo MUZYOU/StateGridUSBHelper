@@ -1,0 +1,15 @@
+# macOS
+.DS_Store
+
+# Build & app bundles
+build/
+dist/
+*.app/
+
+# Python / Swift / misc build caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.build/
+*.log
