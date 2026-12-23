@@ -169,17 +169,21 @@ static bool try_recover_sector11_unique_id(const uint8_t *sec11,
     format_hex4(usb_pid, false, p_lo);
     format_hex4(usb_pid, true, p_up);
 
-    const char *pairs[4][2] = {
+    const char *pairs[8][2] = {
         {v_lo, p_lo},
         {v_up, p_up},
+        {v_lo, p_up},
+        {v_up, p_lo},
         {p_lo, v_lo},
         {p_up, v_up},
+        {p_lo, v_up},
+        {p_up, v_lo},
     };
 
     uint8_t concat_buf[256 + 4 + 4 + 8];
     uint8_t dec[256];
 
-    for (int c = 0; c < 4; c++) {
+    for (int c = 0; c < 8; c++) {
         memcpy(concat_buf, sec11, 256);
         memcpy(concat_buf + 256, pairs[c][0], 4);
         memcpy(concat_buf + 260, pairs[c][1], 4);
@@ -293,6 +297,145 @@ static void make_case_variant(const char *src, bool upper, char *dst, size_t cap
     dst[i] = '\0';
 }
 
+#define EDP_MAX_UID_CANDIDATES 36
+
+static void add_uid_candidate(char candidates[EDP_MAX_UID_CANDIDATES][256],
+                              int *ncand,
+                              const char *val) {
+    if (!val || !val[0] || *ncand >= EDP_MAX_UID_CANDIDATES) return;
+    for (int i = 0; i < *ncand; i++) {
+        if (strcmp(candidates[i], val) == 0) return;
+    }
+    snprintf(candidates[*ncand], 256, "%s", val);
+    (*ncand)++;
+}
+
+static void add_uid_with_cases(char candidates[EDP_MAX_UID_CANDIDATES][256],
+                               int *ncand,
+                               const char *base) {
+    if (!base || !base[0]) return;
+    char lo[256], up[256];
+    add_uid_candidate(candidates, ncand, base);
+    make_case_variant(base, false, lo, sizeof(lo));
+    make_case_variant(base, true, up, sizeof(up));
+    add_uid_candidate(candidates, ncand, lo);
+    add_uid_candidate(candidates, ncand, up);
+}
+
+static void add_serial_variants(char candidates[EDP_MAX_UID_CANDIDATES][256],
+                                int *ncand,
+                                const char *raw_serial) {
+    if (!raw_serial || !raw_serial[0]) return;
+
+    /* Trim leading/trailing ASCII whitespace and control characters */
+    while (*raw_serial && (unsigned char)*raw_serial <= 0x20u) raw_serial++;
+    size_t len = strlen(raw_serial);
+    while (len > 0 && (unsigned char)raw_serial[len - 1] <= 0x20u) len--;
+    if (len == 0) return;
+
+    char clean[240];
+    if (len >= sizeof(clean)) len = sizeof(clean) - 1;
+    memcpy(clean, raw_serial, len);
+    clean[len] = '\0';
+
+    add_uid_with_cases(candidates, ncand, clean);
+
+    /* Windows USBSTOR appends "&0" (or "&1"/"&2"/"&3" for multi-LUN composite drives) */
+    char lo_ser[240], up_ser[240], tmp[256];
+    make_case_variant(clean, false, lo_ser, sizeof(lo_ser));
+    make_case_variant(clean, true, up_ser, sizeof(up_ser));
+
+    static const char *lun_suffixes[] = {"&0", "&1", "&2", "&3"};
+    for (size_t s = 0; s < sizeof(lun_suffixes) / sizeof(lun_suffixes[0]); s++) {
+        snprintf(tmp, sizeof(tmp), "%s%s", clean, lun_suffixes[s]);
+        add_uid_candidate(candidates, ncand, tmp);
+        snprintf(tmp, sizeof(tmp), "%s%s", lo_ser, lun_suffixes[s]);
+        add_uid_candidate(candidates, ncand, tmp);
+        snprintf(tmp, sizeof(tmp), "%s%s", up_ser, lun_suffixes[s]);
+        add_uid_candidate(candidates, ncand, tmp);
+    }
+
+    /* If serial already contains '&', also try the prefix before '&' (and with &0/&1) */
+    const char *amp = strchr(clean, '&');
+    if (amp && amp > clean) {
+        char prefix[240];
+        size_t plen = (size_t)(amp - clean);
+        if (plen >= sizeof(prefix)) plen = sizeof(prefix) - 1;
+        memcpy(prefix, clean, plen);
+        prefix[plen] = '\0';
+        add_uid_with_cases(candidates, ncand, prefix);
+        char lo_p[240], up_p[240];
+        make_case_variant(prefix, false, lo_p, sizeof(lo_p));
+        make_case_variant(prefix, true, up_p, sizeof(up_p));
+        for (size_t s = 0; s < 2; s++) {
+            snprintf(tmp, sizeof(tmp), "%s%s", prefix, lun_suffixes[s]);
+            add_uid_candidate(candidates, ncand, tmp);
+            snprintf(tmp, sizeof(tmp), "%s%s", lo_p, lun_suffixes[s]);
+            add_uid_candidate(candidates, ncand, tmp);
+            snprintf(tmp, sizeof(tmp), "%s%s", up_p, lun_suffixes[s]);
+            add_uid_candidate(candidates, ncand, tmp);
+        }
+    }
+
+    /* Also try stripping leading zeros if serial is zero-padded */
+    const char *nz = clean;
+    while (*nz == '0') nz++;
+    if (nz > clean && *nz != '\0') {
+        add_uid_with_cases(candidates, ncand, nz);
+        snprintf(tmp, sizeof(tmp), "%s&0", nz);
+        add_uid_with_cases(candidates, ncand, tmp);
+    }
+}
+
+static bool try_decrypt_part_at_region(int fd,
+                                       uint64_t disk_bytes,
+                                       uint32_t sec_sz,
+                                       uint64_t base_byte_off,
+                                       bool using_backup,
+                                       uint8_t part_sec,
+                                       const char *usb_vid,
+                                       const char *usb_pid,
+                                       const char *usb_serial,
+                                       edp_disk_meta_t *out_meta,
+                                       uint8_t out_dec12[512],
+                                       uint16_t *out_ver) {
+    uint64_t off11 = using_backup ? (base_byte_off + (uint64_t)(11u - 4u) * sec_sz)
+                                  : (base_byte_off + 11u * sec_sz);
+    uint64_t off12 = using_backup ? (base_byte_off + (uint64_t)(part_sec - 4u) * sec_sz)
+                                  : (base_byte_off + (uint64_t)part_sec * sec_sz);
+
+    uint8_t sec11[4096], sec12[4096];
+    if (off12 + sec_sz > disk_bytes || !pread_exact(fd, sec12, sec_sz, off12)) {
+        return false;
+    }
+    bool has_sec11 = (off11 + sec_sz <= disk_bytes) && pread_exact(fd, sec11, sec_sz, off11);
+
+    char candidates[EDP_MAX_UID_CANDIDATES][256];
+    int ncand = 0;
+
+    if (has_sec11) {
+        if (rd_le32(sec11) == 0x424B5244u) { /* "DRKB" */
+            out_meta->diag_has_sec11_drkb = true;
+        }
+        char uid11[256];
+        if (try_recover_sector11_unique_id(sec11, usb_vid, usb_pid, disk_bytes, uid11)) {
+            out_meta->diag_sec11_recovered = true;
+            add_uid_with_cases(candidates, &ncand, uid11);
+        }
+    }
+    add_serial_variants(candidates, &ncand, usb_serial);
+
+    out_meta->diag_candidates_tried += ncand;
+
+    for (int i = 0; i < ncand; i++) {
+        if (try_decrypt_part_sector(sec12, candidates[i], out_dec12, out_ver)) {
+            snprintf(out_meta->unique_id, sizeof(out_meta->unique_id), "%s", candidates[i]);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool edp_probe_disk(int fd,
                     const char *device_path,
                     const char *usb_vid,
@@ -334,11 +477,10 @@ bool edp_probe_disk(int fd,
         }
     }
 
-    uint8_t sec4[4096], sec11[4096], sec12[4096];
-    bool found_tag = false;
+    uint8_t sec4[4096];
+    bool found_primary_tag = false;
     uint8_t part_sec = 12, part_cnt = 1;
     uint64_t base_byte_off = 0;
-    bool using_backup = false;
 
     for (int oi = 0; oi < num_offsets; oi++) {
         uint64_t off4 = (uint64_t)(candidate_offsets[oi] + 4u) * sec_sz;
@@ -346,77 +488,49 @@ bool edp_probe_disk(int fd,
             if (parse_tag_index_sector(sec4, sec_sz, &part_sec, &part_cnt)) {
                 out_meta->sector_offset = candidate_offsets[oi];
                 base_byte_off = (uint64_t)candidate_offsets[oi] * sec_sz;
-                found_tag = true;
+                found_primary_tag = true;
                 break;
             }
         }
     }
 
-    /* Fallback: backup sectors stored at disk_size - 0x80000 (mirrors sectors 4..12) */
-    if (!found_tag && disk_bytes > 0x80000u + 9u * sec_sz) {
-        uint64_t bkp_base = disk_bytes - 0x80000u;
-        if (pread_exact(fd, sec4, sec_sz, bkp_base) &&
-            parse_tag_index_sector(sec4, sec_sz, &part_sec, &part_cnt)) {
-            found_tag = true;
-            using_backup = true;
-            base_byte_off = bkp_base;
-        }
-    }
-
-    if (!found_tag) {
-        set_err(err_buf, err_cap, "未检测到国网安全U盘特征标识（Sector 4 Tag Index 不匹配）");
-        return false;
-    }
-
-    out_meta->part_info_sector = part_sec;
-    out_meta->part_info_count = part_cnt;
-    out_meta->used_backup_meta = using_backup;
-
-    uint64_t off11 = using_backup ? (base_byte_off + (uint64_t)(11u - 4u) * sec_sz)
-                                  : (base_byte_off + 11u * sec_sz);
-    uint64_t off12 = using_backup ? (base_byte_off + (uint64_t)(part_sec - 4u) * sec_sz)
-                                  : (base_byte_off + (uint64_t)part_sec * sec_sz);
-
-    if (!pread_exact(fd, sec12, sec_sz, off12)) {
-        set_err(err_buf, err_cap, "读取分区加密信息扇区失败");
-        return false;
-    }
-    bool has_sec11 = pread_exact(fd, sec11, sec_sz, off11);
-
-    /* Collect candidate UniqueID strings to decrypt Sector 12 ("EDPF") */
-    char candidates[12][256];
-    int ncand = 0;
-
-    if (has_sec11) {
-        char uid11[256];
-        if (try_recover_sector11_unique_id(sec11, usb_vid, usb_pid, disk_bytes, uid11)) {
-            snprintf(candidates[ncand++], 256, "%s", uid11);
-            make_case_variant(uid11, false, candidates[ncand++], 256);
-            make_case_variant(uid11, true, candidates[ncand++], 256);
-        }
-    }
-    if (usb_serial && usb_serial[0]) {
-        snprintf(candidates[ncand++], 256, "%s", usb_serial);
-        make_case_variant(usb_serial, false, candidates[ncand++], 256);
-        make_case_variant(usb_serial, true, candidates[ncand++], 256);
-        /* Windows often appends "&0" to USBSTOR serial or strips after '&' */
-        snprintf(candidates[ncand++], 256, "%s&0", usb_serial);
-        char lo_ser[240], up_ser[240];
-        make_case_variant(usb_serial, false, lo_ser, sizeof(lo_ser));
-        make_case_variant(usb_serial, true, up_ser, sizeof(up_ser));
-        snprintf(candidates[ncand++], 256, "%s&0", lo_ser);
-        snprintf(candidates[ncand++], 256, "%s&0", up_ser);
-    }
-
     uint8_t dec12[512];
     uint16_t ver = 0;
     bool ok12 = false;
-    for (int i = 0; i < ncand; i++) {
-        if (try_decrypt_part_sector(sec12, candidates[i], dec12, &ver)) {
-            snprintf(out_meta->unique_id, sizeof(out_meta->unique_id), "%s", candidates[i]);
-            ok12 = true;
-            break;
+    bool found_any_tag = found_primary_tag;
+
+    if (found_primary_tag) {
+        out_meta->part_info_sector = part_sec;
+        out_meta->part_info_count = part_cnt;
+        out_meta->used_backup_meta = false;
+        ok12 = try_decrypt_part_at_region(fd, disk_bytes, sec_sz, base_byte_off, false,
+                                          part_sec, usb_vid, usb_pid, usb_serial,
+                                          out_meta, dec12, &ver);
+    }
+
+    /* Fallback: try end-of-disk backup sectors (disk_size - 0x80000, mirrors sectors 4..12)
+     * whenever primary tag wasn't found OR primary Sector 12 failed to decrypt. */
+    if (!ok12 && disk_bytes > 0x80000u + 9u * sec_sz) {
+        uint64_t bkp_base = disk_bytes - 0x80000u;
+        uint8_t bkp_part_sec = part_sec, bkp_part_cnt = part_cnt;
+        if (pread_exact(fd, sec4, sec_sz, bkp_base) &&
+            parse_tag_index_sector(sec4, sec_sz, &bkp_part_sec, &bkp_part_cnt)) {
+            found_any_tag = true;
+            out_meta->diag_tried_backup = true;
+            if (try_decrypt_part_at_region(fd, disk_bytes, sec_sz, bkp_base, true,
+                                           bkp_part_sec, usb_vid, usb_pid, usb_serial,
+                                           out_meta, dec12, &ver)) {
+                out_meta->part_info_sector = bkp_part_sec;
+                out_meta->part_info_count = bkp_part_cnt;
+                out_meta->used_backup_meta = true;
+                ok12 = true;
+            }
         }
+    }
+
+    if (!found_any_tag) {
+        set_err(err_buf, err_cap, "未检测到国网安全U盘特征标识（Sector 4 Tag Index 不匹配）");
+        return false;
     }
 
     if (!ok12) {
@@ -460,6 +574,41 @@ static void detect_fs_from_vbr(const uint8_t sec[512], edp_fs_type_t *out_fs, ch
     *out_fs = EDP_FS_UNKNOWN;
 }
 
+static bool try_decrypt_file_key(uint8_t mode,
+                                 const uint8_t enc_file_key[16],
+                                 const char *key_pwd,
+                                 size_t key_len,
+                                 uint32_t expected_crc,
+                                 uint8_t out_fkey[16]) {
+    uint8_t md5_key[16];
+    edp_md5((const uint8_t *)key_pwd, strlen(key_pwd), md5_key);
+
+    uint8_t fkey[16];
+    memset(fkey, 0, sizeof(fkey));
+
+    bool dec_ok = false;
+    if (mode == EDP_ENC_MODE_SM4_V1 || mode == EDP_ENC_MODE_SM4_ECB) {
+        dec_ok = edp_sm4_ecb_decrypt(enc_file_key, 16, md5_key, fkey);
+    } else if (mode == EDP_ENC_MODE_AES_ECB) {
+        dec_ok = edp_aes128_ecb_decrypt(enc_file_key, 16, md5_key, fkey);
+        if (dec_ok && edp_crc32(0, fkey, key_len) != expected_crc) {
+            /* Match EdpEDiskCtrl.dll fallback: try legacy tweaked AES if AES-ECB CRC mismatches */
+            dec_ok = edp_tweaked_aes_decrypt(0, enc_file_key, 16, md5_key, 16, fkey);
+        }
+    } else {
+        dec_ok = edp_tweaked_aes_decrypt(0, enc_file_key, 16, md5_key, 16, fkey);
+    }
+    edp_secure_zero(md5_key, sizeof(md5_key));
+
+    if (dec_ok && edp_crc32(0, fkey, key_len) == expected_crc) {
+        memcpy(out_fkey, fkey, 16);
+        edp_secure_zero(fkey, sizeof(fkey));
+        return true;
+    }
+    edp_secure_zero(fkey, sizeof(fkey));
+    return false;
+}
+
 bool edp_unlock_exchange(int fd,
                          const edp_disk_meta_t *meta,
                          const char *password,
@@ -484,43 +633,31 @@ bool edp_unlock_exchange(int fd,
         return false;
     }
 
-    /* Step 2: Prepare key-derivation password (handle v0x206 default password substitution) */
-    char key_pwd[256];
-    memset(key_pwd, 0, sizeof(key_pwd));
-    if (meta->format_version == 0x0206u && strcmp(password, "0000aaaa") == 0) {
-        char derived[16];
-        edp_default_pwd_transform(derived);
-        snprintf(key_pwd, sizeof(key_pwd), "%s", derived);
-        edp_secure_zero(derived, sizeof(derived));
-    } else {
-        snprintf(key_pwd, sizeof(key_pwd), "%s", password);
-    }
-
-    uint8_t md5_key[16];
-    edp_md5((const uint8_t *)key_pwd, strlen(key_pwd), md5_key);
-    edp_secure_zero(key_pwd, sizeof(key_pwd));
-
-    /* Step 3: Decrypt FileKey according to EncryptMode */
+    /* Step 2 & 3: Derive MD5 key and decrypt FileKey according to EncryptMode.
+     * For v0x0206 default password "0000aaaa", try factory derived string first,
+     * and fall back to raw "0000aaaa" if user manually reset password back to it. */
     uint8_t fkey[16];
     memset(fkey, 0, sizeof(fkey));
     size_t key_len = (meta->format_version == 0x0206u) ? 16u : 8u;
     uint8_t mode = out_session->share.encrypt_mode;
+    bool key_ok = false;
 
-    bool dec_ok = false;
-    if (mode == EDP_ENC_MODE_SM4_V1 || mode == EDP_ENC_MODE_SM4_ECB) {
-        dec_ok = edp_sm4_ecb_decrypt(out_session->share.enc_file_key, 16, md5_key, fkey);
-    } else if (mode == EDP_ENC_MODE_AES_ECB) {
-        dec_ok = edp_aes128_ecb_decrypt(out_session->share.enc_file_key, 16, md5_key, fkey);
-        if (dec_ok && edp_crc32(0, fkey, key_len) != out_session->share.file_key_crc) {
-            /* Match EdpEDiskCtrl.dll fallback: try legacy tweaked AES if AES-ECB CRC mismatches */
-            dec_ok = edp_tweaked_aes_decrypt(0, out_session->share.enc_file_key, 16, md5_key, 16, fkey);
+    if (meta->format_version == 0x0206u && strcmp(password, "0000aaaa") == 0) {
+        char derived[16];
+        edp_default_pwd_transform(derived);
+        key_ok = try_decrypt_file_key(mode, out_session->share.enc_file_key,
+                                      derived, key_len, out_session->share.file_key_crc, fkey);
+        edp_secure_zero(derived, sizeof(derived));
+        if (!key_ok) {
+            key_ok = try_decrypt_file_key(mode, out_session->share.enc_file_key,
+                                          password, key_len, out_session->share.file_key_crc, fkey);
         }
     } else {
-        dec_ok = edp_tweaked_aes_decrypt(0, out_session->share.enc_file_key, 16, md5_key, 16, fkey);
+        key_ok = try_decrypt_file_key(mode, out_session->share.enc_file_key,
+                                      password, key_len, out_session->share.file_key_crc, fkey);
     }
-    edp_secure_zero(md5_key, sizeof(md5_key));
 
-    if (!dec_ok || edp_crc32(0, fkey, key_len) != out_session->share.file_key_crc) {
+    if (!key_ok) {
         edp_secure_zero(fkey, sizeof(fkey));
         edp_session_wipe(out_session);
         set_err(err_buf, err_cap, "交换区密钥校验失败（FileKeyCRC 不匹配）");

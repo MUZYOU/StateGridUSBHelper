@@ -256,14 +256,20 @@ struct MainWindowView: View {
             case .mounted(let readOnly):
                 let st = bridge.status
                 let fsLabel = st?.fsType ?? "未知"
-                let modeTag = readOnly ? "当前模式：\(fsLabel)（只读）" : "当前模式：\(fsLabel)（可读写）"
+                let modeTag = bridge.pendingCommitRetry
+                    ? "待重试同步落盘"
+                    : (readOnly ? "当前模式：\(fsLabel)（只读）" : "当前模式：\(fsLabel)（可读写）")
                 statusHeader(
-                    title: "交换区已挂载",
-                    subtitle: readOnly
-                        ? "已安全只读打开，可直接预览或拷贝文件到 Mac（不改动原盘数据）。"
-                        : "已在访达打开，可直接拖放、编辑和保存文件；用完请务必点击「安全退出」同步落盘。",
+                    title: bridge.pendingCommitRetry ? "等待重新同步落盘（修改尚未丢失）" : "交换区已挂载",
+                    subtitle: bridge.pendingCommitRetry
+                        ? "虚拟卷已安全卸载，您的改动仍保存在本地加密缓存中。处理下方提示后，请再次点击「重试同步落盘」写回 U 盘。"
+                        : (readOnly
+                            ? "已安全只读打开，可直接预览或拷贝文件到 Mac（不改动原盘数据）。"
+                            : "已在访达打开，可直接拖放、编辑和保存文件；用完请务必点击「安全退出」同步落盘。"),
                     rightTag: modeTag,
-                    accent: readOnly ? Color(red: 0.15, green: 0.52, blue: 0.85) : Color(red: 0.11, green: 0.62, blue: 0.36)
+                    accent: bridge.pendingCommitRetry
+                        ? Color(red: 0.86, green: 0.42, blue: 0.06)
+                        : (readOnly ? Color(red: 0.15, green: 0.52, blue: 0.85) : Color(red: 0.11, green: 0.62, blue: 0.36))
                 )
                 metricsRow(
                     total: ByteFormatter.binary(st?.totalBytes ?? 0),
@@ -506,14 +512,14 @@ struct MainWindowView: View {
                     .padding(.vertical, 4)
             }
             .buttonStyle(.bordered)
-            .disabled(!isMounted)
+            .disabled(!isMounted || bridge.pendingCommitRetry)
 
             Spacer()
 
             Button {
                 bridge.safeEject()
             } label: {
-                Label("安全退出", systemImage: "eject.fill")
+                Label(bridge.pendingCommitRetry ? "重试同步落盘" : "安全退出", systemImage: "eject.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .frame(minWidth: 104)
                     .padding(.vertical, 4)

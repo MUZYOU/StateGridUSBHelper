@@ -64,6 +64,8 @@ static bool run_hdiutil_attach_ro(const char *url, char out_dev[64], char out_mn
         execl("/usr/bin/hdiutil", "hdiutil", "attach",
               "-readonly",
               "-noautoopen",
+              "-noautofsck",
+              "-noverify",
               "-imagekey", "diskimage-class=CRawDiskImage",
               url, (char *)NULL);
         _exit(127);

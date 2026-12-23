@@ -198,12 +198,140 @@ static void test_synthetic_v0206_sm4_disk(void) {
     printf("[PASS] Synthetic v0x0206 SM4-ECB probe, password check, and decrypted read\n");
 }
 
+static void build_synthetic_sec4(uint8_t sec4[512], uint32_t seed, uint8_t part_sec) {
+    memset(sec4, 0, 512);
+    snprintf((char *)sec4, 24, "$$$%u$$$", seed);
+    uint8_t payload4[0xF4 * 2];
+    memset(payload4, 0, sizeof(payload4));
+    put_le32(payload4 + 0x00, seed ^ 0x88888888u);
+    put_le32(payload4 + 0x21, 0x42474C4Cu); /* "LLGB" */
+    payload4[0x2b] = part_sec;
+    payload4[0x2c] = 1;
+    uint16_t k = (uint16_t)((seed & 0xFFFFu) ^ ((seed >> 16) & 0xFFFFu));
+    for (int i = 0; i < 0xF4; i++) {
+        uint16_t w = (uint16_t)payload4[i * 2] | ((uint16_t)payload4[i * 2 + 1] << 8);
+        w ^= k;
+        put_le16(payload4 + i * 2, w);
+        k = (uint16_t)(k + 0x100u - (uint16_t)i - 1u);
+    }
+    memcpy(sec4 + 0x18, payload4, sizeof(payload4));
+}
+
+static void test_probe_variants_backup_and_pwd_fallback(void) {
+    char tmpl[] = "/tmp/edp-unit-var-XXXXXX";
+    int fd = mkstemp(tmpl);
+    assert(fd >= 0);
+
+    const uint64_t total_sectors = 4096; /* 2 MB */
+    const uint64_t total_bytes = total_sectors * 512ULL;
+    assert(ftruncate(fd, (off_t)total_bytes) == 0);
+
+    uint8_t sec4[512];
+    build_synthetic_sec4(sec4, 987654321u, 12);
+    assert(pwrite(fd, sec4, 512, 4 * 512) == 512);
+
+    /* Case 1: Multi-LUN "&1" serial + raw "0000aaaa" MD5 key (manually reset default password) */
+    const char *uid_lun1 = "E0D55EA57491E3C1691A0045&1";
+    const char *user_pwd = "0000aaaa";
+    uint8_t raw_md5[16];
+    edp_md5((const uint8_t *)user_pwd, strlen(user_pwd), raw_md5);
+
+    uint8_t file_key[16];
+    for (int i = 0; i < 16; i++) file_key[i] = (uint8_t)(0x33u + i * 13u);
+    uint8_t enc_file_key[16];
+    assert(edp_sm4_ecb_encrypt(file_key, 16, raw_md5, enc_file_key));
+
+    uint8_t sec12_plain[512];
+    memset(sec12_plain, 0, sizeof(sec12_plain));
+    memcpy(sec12_plain + 0x00, "EDPF", 4);
+    put_le32(sec12_plain + 0x0C, EDP_PART_TYPE_SHARE);
+    put_le32(sec12_plain + 0x14, 1);
+    put_le64(sec12_plain + 0x18, 64);
+    put_le32(sec12_plain + 0x20, 512);
+    put_le64(sec12_plain + 0x28, 1024ULL * 512ULL);
+    put_le32(sec12_plain + 0x30, edp_crc32(0, (const uint8_t *)user_pwd, strlen(user_pwd)));
+    put_le32(sec12_plain + 0x34, edp_crc32(0, file_key, 16));
+    memcpy(sec12_plain + 0x38, enc_file_key, 16);
+    sec12_plain[0x58] = EDP_ENC_MODE_SM4_V1;
+    put_le16(sec12_plain + 0x120, (uint16_t)(0x0206u ^ 0x88u));
+
+    uint8_t uid_crc_le[4];
+    put_le32(uid_crc_le, edp_crc32(0, (const uint8_t *)uid_lun1, strlen(uid_lun1)));
+    uint8_t sec12_enc[512];
+    assert(edp_tweaked_aes_encrypt(0, sec12_plain, 512, uid_crc_le, 4, sec12_enc));
+    assert(pwrite(fd, sec12_enc, 512, 12 * 512) == 512);
+
+    uint8_t vbr_plain[512], vbr_enc[512];
+    memset(vbr_plain, 0, sizeof(vbr_plain));
+    memcpy(vbr_plain + 3, "EXFAT   ", 8);
+    vbr_plain[510] = 0x55; vbr_plain[511] = 0xAA;
+    assert(edp_sm4_ecb_encrypt(vbr_plain, 512, file_key, vbr_enc));
+    assert(pwrite(fd, vbr_enc, 512, 64 * 512) == 512);
+
+    edp_disk_meta_t meta;
+    char err[256] = {0};
+    assert(edp_probe_disk(fd, tmpl, "0951", "1666", "e0d55ea57491e3c1691a0045", &meta, err, sizeof(err)));
+    assert(strcmp(meta.unique_id, uid_lun1) == 0);
+    assert(!meta.used_backup_meta);
+
+    /* Unlock must succeed via raw "0000aaaa" fallback when factory transform doesn't match FileKeyCRC */
+    edp_session_t sess;
+    assert(edp_unlock_exchange(fd, &meta, "0000aaaa", &sess, err, sizeof(err)));
+    assert(sess.fs_type == EDP_FS_EXFAT);
+    edp_session_wipe(&sess);
+
+    /* Case 2: Primary Sector 12 corrupted while primary Sector 4 is intact -> fallback to end-of-disk backup! */
+    uint64_t bkp_base = total_bytes - 0x80000u;
+    assert(pwrite(fd, sec4, 512, (off_t)bkp_base) == 512);
+    /* Write Sector 11 ("DRKB") with mixed-case VID/PID recovery in backup region */
+    uint8_t sec11[512];
+    memset(sec11, 0, sizeof(sec11));
+    memcpy(sec11, "DRKB", 4);
+    uint8_t pdkb_plain[256];
+    memset(pdkb_plain, 0, sizeof(pdkb_plain));
+    memcpy(pdkb_plain, "PDKB", 4);
+    const char *uid_bkp = "CUSTOM_BKP_UID&0";
+    memcpy(pdkb_plain + 4, uid_bkp, strlen(uid_bkp));
+
+    uint8_t concat_buf[256 + 4 + 4 + 8];
+    memcpy(concat_buf, sec11, 256);
+    memcpy(concat_buf + 256, "0951", 4);
+    memcpy(concat_buf + 260, "AbCd", 4); /* mixed case won't match; use "0951" + "ABCD" (v_lo + p_up) */
+    memcpy(concat_buf + 260, "ABCD", 4);
+    put_le64(concat_buf + 264, total_bytes);
+    uint8_t s11_crc_le[4];
+    put_le32(s11_crc_le, edp_crc32(0, concat_buf, sizeof(concat_buf)));
+    assert(edp_tweaked_aes_encrypt(0, pdkb_plain, 256, s11_crc_le, 4, sec11 + 256));
+    assert(pwrite(fd, sec11, 512, (off_t)(bkp_base + (11u - 4u) * 512u)) == 512);
+
+    put_le32(uid_crc_le, edp_crc32(0, (const uint8_t *)uid_bkp, strlen(uid_bkp)));
+    assert(edp_tweaked_aes_encrypt(0, sec12_plain, 512, uid_crc_le, 4, sec12_enc));
+    assert(pwrite(fd, sec12_enc, 512, (off_t)(bkp_base + (12u - 4u) * 512u)) == 512);
+
+    /* Corrupt primary Sector 12 */
+    uint8_t garbage[512];
+    memset(garbage, 0xFF, sizeof(garbage));
+    assert(pwrite(fd, garbage, 512, 12 * 512) == 512);
+
+    assert(edp_probe_disk(fd, tmpl, "0951", "abcd", "UNRELATED_SERIAL", &meta, err, sizeof(err)));
+    assert(meta.used_backup_meta);
+    assert(meta.diag_tried_backup);
+    assert(meta.diag_has_sec11_drkb);
+    assert(meta.diag_sec11_recovered);
+    assert(strcmp(meta.unique_id, uid_bkp) == 0);
+
+    close(fd);
+    unlink(tmpl);
+    printf("[PASS] Multi-LUN &1, raw 0000aaaa fallback, Sector 11 mixed-case & backup fallback\n");
+}
+
 int main(void) {
     test_aes128_nist();
     test_sm4_gmt();
     test_tweaked_aes();
     test_default_pwd_and_crc();
     test_synthetic_v0206_sm4_disk();
+    test_probe_variants_backup_and_pwd_fallback();
     printf("All EdpEDisk core unit tests passed!\n");
     return 0;
 }

@@ -48,6 +48,10 @@ typedef struct {
     uint8_t  part_info_sector;  /* From Sector 4 tag index (usually 12) */
     uint8_t  part_info_count;   /* Sector count (usually 1) */
     bool     used_backup_meta;  /* True if loaded from end-of-disk backup */
+    bool     diag_has_sec11_drkb;   /* Sanitized diag: Sector 11 starts with "DRKB" */
+    bool     diag_sec11_recovered;  /* Sanitized diag: Sector 11 PDKB decrypted */
+    bool     diag_tried_backup;     /* Sanitized diag: end-of-disk backup area probed */
+    int      diag_candidates_tried; /* Sanitized diag: count of UniqueID candidates tried */
     char     unique_id[256];    /* Resolved UniqueID used to decrypt metadata */
     int      partition_count;
     edp_partition_info_t partitions[3];

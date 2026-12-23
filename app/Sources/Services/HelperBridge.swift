@@ -24,6 +24,7 @@ final class HelperBridge: ObservableObject {
     @Published var phase: SessionPhase = .waitingDevice
     @Published var status: HelperStatus?
     @Published var lastError: String?
+    @Published var pendingCommitRetry: Bool = false
 
     private var activeSockPath: String?
     private var activeProcess: Process?
@@ -95,14 +96,17 @@ final class HelperBridge: ObservableObject {
 
         phase = .unlocking
         lastError = nil
+        pendingCommitRetry = false
         activeDeviceBSD = device.bsdName
 
         let uid = getuid()
         let gid = getgid()
+        let appPID = getpid()
         let nonce = UUID().uuidString.prefix(8)
         let pwdFile = "/tmp/edp-p-\(uid)-\(nonce).tmp"
         let sockPath = "/tmp/edp-ctl-\(uid)-\(nonce).sock"
         let readyFile = "/tmp/edp-rdy-\(uid)-\(nonce).json"
+        let cancelFile = "/tmp/edp-cxl-\(uid)-\(nonce).flag"
         let launchScript = "/tmp/edp-run-\(uid)-\(nonce).sh"
         let logFile = Self.logFileURL.path
 
@@ -122,6 +126,7 @@ final class HelperBridge: ObservableObject {
 
         try? FileManager.default.removeItem(atPath: sockPath)
         try? FileManager.default.removeItem(atPath: readyFile)
+        try? FileManager.default.removeItem(atPath: cancelFile)
         try? FileManager.default.removeItem(atPath: launchScript)
 
         // Build UTF-8 shell launcher script at a pure-ASCII /tmp path so AppleScript
@@ -133,6 +138,8 @@ final class HelperBridge: ObservableObject {
             "--pwd-file", shellQuote(pwdFile),
             "--sock", shellQuote(sockPath),
             "--ready-file", shellQuote(readyFile),
+            "--cancel-file", shellQuote(cancelFile),
+            "--parent-pid", "\(appPID)",
             "--log-file", shellQuote(logFile),
             "--uid", "\(uid)",
             "--gid", "\(gid)"
@@ -296,9 +303,12 @@ final class HelperBridge: ObservableObject {
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
             if proc.isRunning {
+                // Signal root edp-helper to abort any in-flight hdiutil child and exit cleanly
+                // before terminating osascript, preventing orphaned background root helpers.
+                try? "1".write(toFile: cancelFile, atomically: true, encoding: .utf8)
                 proc.terminate()
                 let msg = "等待管理员授权或加密卷挂载超时，请重试或导出诊断包查看日志。"
-                Self.appendAppLog("unlock timeout while osascript still running")
+                Self.appendAppLog("unlock timeout while osascript still running (cancel signal written)")
                 Task { @MainActor in
                     self?.activeProcess = nil
                     self?.lastError = msg
@@ -306,6 +316,7 @@ final class HelperBridge: ObservableObject {
                 }
                 return
             }
+            try? FileManager.default.removeItem(atPath: cancelFile)
 
             let errText = stderrBox.snapshotString().trimmingCharacters(in: .whitespacesAndNewlines)
             Self.appendAppLog("osascript exited early without readyFile: rc=\(proc.terminationStatus) stderr=\(errText)")
@@ -330,22 +341,77 @@ final class HelperBridge: ObservableObject {
 
     func safeEject(completion: ((Bool) -> Void)? = nil) {
         guard let sock = activeSockPath else {
+            pendingCommitRetry = false
             phase = .safeToRemove
             completion?(true)
             return
         }
-        phase = .ejecting(committing: false)
+        let isRetryCommit = pendingCommitRetry
+        phase = .ejecting(committing: isRetryCommit)
         lastError = nil
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let resp = Self.sendUnixCommand(socketPath: sock, command: "eject\n", timeoutSeconds: 300)
+            // Allow up to 30 minutes for large multi-GB encrypted write-backs over USB 2.0.
+            let resp = Self.sendUnixCommand(socketPath: sock, command: "eject\n", timeoutSeconds: 1800)
+            let probeAfterNil: Data? = (resp == nil)
+                ? Self.sendUnixCommand(socketPath: sock, command: "status\n", timeoutSeconds: 3)
+                : nil
+
             Task { @MainActor in
                 guard let self else { return }
                 guard let data = resp else {
+                    // Never assume safeToRemove blindly on socket timeout/EOF; verify helper state first.
+                    if let probe = probeAfterNil,
+                       let st = try? JSONDecoder().decode(HelperStatus.self, from: probe) {
+                        self.status = st
+                        if st.state == "ejected" {
+                            self.stopPolling()
+                            self.activeSockPath = nil
+                            self.activeProcess = nil
+                            self.pendingCommitRetry = false
+                            self.phase = .safeToRemove
+                            completion?(true)
+                        } else if st.state == "ejecting" || st.state == "committing" {
+                            self.phase = .ejecting(committing: st.state == "committing")
+                            completion?(false)
+                        } else if st.state == "commit_failed" {
+                            self.pendingCommitRetry = true
+                            self.lastError = st.error.isEmpty ? "写入物理 U 盘失败，请重试同步落盘" : st.error
+                            self.phase = .mounted(readOnly: st.readOnly)
+                            completion?(false)
+                        } else {
+                            self.lastError = st.error.isEmpty ? "安全退出未完成，请重试" : st.error
+                            self.phase = .mounted(readOnly: st.readOnly)
+                            completion?(false)
+                        }
+                        return
+                    }
+
+                    if let proc = self.activeProcess, proc.isRunning {
+                        let msg = "与后台落盘服务通信超时，请暂勿拔出 U 盘，等待同步完成后再操作。"
+                        Self.appendAppLog("safeEject socket ended while helper process still running")
+                        self.lastError = msg
+                        self.phase = .mounted(readOnly: self.status?.readOnly ?? false)
+                        completion?(false)
+                        return
+                    }
+
+                    let exitCode = self.activeProcess?.terminationStatus ?? 0
+                    let cleanExit = (self.activeProcess == nil || exitCode == 0)
                     self.stopPolling()
                     self.activeSockPath = nil
-                    self.phase = .safeToRemove
-                    completion?(true)
+                    self.activeProcess = nil
+                    self.pendingCommitRetry = false
+                    if cleanExit {
+                        self.phase = .safeToRemove
+                        completion?(true)
+                    } else {
+                        let msg = "后台挂载服务在退出前异常终止，请勿立即信任落盘结果并导出诊断包查看日志。"
+                        Self.appendAppLog("safeEject helper exited unexpectedly rc=\(exitCode)")
+                        self.lastError = msg
+                        self.phase = .error(msg)
+                        completion?(false)
+                    }
                     return
                 }
                 if let st = try? JSONDecoder().decode(HelperStatus.self, from: data) {
@@ -354,15 +420,18 @@ final class HelperBridge: ObservableObject {
                         self.stopPolling()
                         self.activeSockPath = nil
                         self.activeProcess = nil
+                        self.pendingCommitRetry = false
                         self.phase = .safeToRemove
                         completion?(true)
                     } else {
                         let msg = st.error.isEmpty ? "安全退出失败，请确认访达与办公软件已关闭该盘文件" : st.error
+                        self.pendingCommitRetry = (st.state == "commit_failed")
                         self.lastError = msg
                         self.phase = .mounted(readOnly: st.readOnly)
                         completion?(false)
                     }
                 } else if let fail = try? JSONDecoder().decode(HelperReadyFailure.self, from: data) {
+                    self.pendingCommitRetry = (fail.state == "commit_failed")
                     self.lastError = fail.error
                     self.phase = .mounted(readOnly: self.status?.readOnly ?? false)
                     completion?(false)
@@ -379,6 +448,7 @@ final class HelperBridge: ObservableObject {
         guard !isMountedOrBusy else { return }
         status = nil
         lastError = nil
+        pendingCommitRetry = false
         phase = (device == nil) ? .waitingDevice : .readyToUnlock
     }
 
@@ -405,12 +475,23 @@ final class HelperBridge: ObservableObject {
                 Task { @MainActor in
                     guard let self else { return }
                     self.missedPolls += 1
+                    // While ejecting/committing, do not treat transient poll timeouts as finished
+                    // while the helper process is still actively writing encrypted sectors to USB.
+                    if case .ejecting = self.phase, self.activeProcess?.isRunning == true {
+                        return
+                    }
                     if self.missedPolls >= 4 {
                         self.stopPolling()
                         self.activeSockPath = nil
+                        self.pendingCommitRetry = false
                         if case .ejecting = self.phase {
-                            self.phase = .safeToRemove
+                            let cleanExit = (self.activeProcess == nil || self.activeProcess?.terminationStatus == 0)
+                            self.activeProcess = nil
+                            self.phase = cleanExit
+                                ? .safeToRemove
+                                : .error("底层落盘服务异常退出，请勿盲目拔盘并导出诊断包排查。")
                         } else {
+                            self.activeProcess = nil
                             self.phase = .error("底层挂载服务已意外退出，请确认 U 盘连接是否稳定。")
                         }
                     }
@@ -423,6 +504,7 @@ final class HelperBridge: ObservableObject {
                 self.status = st
                 switch st.state {
                 case "mounted":
+                    self.pendingCommitRetry = false
                     if case .ejecting = self.phase {
                         // Ignore stale poll while ejecting
                     } else {
@@ -432,10 +514,30 @@ final class HelperBridge: ObservableObject {
                     self.phase = .ejecting(committing: false)
                 case "committing":
                     self.phase = .ejecting(committing: true)
+                case "commit_failed":
+                    self.pendingCommitRetry = true
+                    if !st.error.isEmpty {
+                        self.lastError = st.error
+                    }
+                    if case .ejecting = self.phase {
+                        // Let safeEject completion handle transition cleanly if in flight
+                    } else {
+                        self.phase = .mounted(readOnly: st.readOnly)
+                    }
                 case "ejected":
                     self.stopPolling()
                     self.activeSockPath = nil
+                    self.activeProcess = nil
+                    self.pendingCommitRetry = false
                     self.phase = .safeToRemove
+                case "error":
+                    self.stopPolling()
+                    self.activeSockPath = nil
+                    self.activeProcess = nil
+                    self.pendingCommitRetry = false
+                    let msg = st.error.isEmpty ? "底层服务发生异常" : st.error
+                    self.lastError = msg
+                    self.phase = .error(msg)
                 default:
                     break
                 }

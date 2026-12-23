@@ -155,13 +155,20 @@ final class USBDeviceMonitor: ObservableObject {
         IOObjectRetain(cur)
 
         for _ in 0..<20 {
+            let isUSBDeviceNode: Bool
             if !meta.foundUSB, let vid = intProperty(cur, "idVendor"), let pid = intProperty(cur, "idProduct") {
                 meta.foundUSB = true
                 meta.vidHex = String(format: "%04x", vid & 0xFFFF)
                 meta.pidHex = String(format: "%04x", pid & 0xFFFF)
+                isUSBDeviceNode = true
+            } else {
+                isUSBDeviceNode = false
             }
+
             if meta.serial.isEmpty {
-                if let s = stringProperty(cur, "USB Serial Number") ?? stringProperty(cur, "kUSBSerialNumberString") {
+                if let s = stringProperty(cur, "USB Serial Number")
+                    ?? stringProperty(cur, "kUSBSerialNumberString")
+                    ?? (isUSBDeviceNode ? stringProperty(cur, "Serial Number") : nil) {
                     meta.serial = s.trimmingCharacters(in: .whitespacesAndNewlines)
                 } else if let info = dictProperty(cur, "USB Device Info"),
                           let s = (info["kUSBSerialNumberString"] as? String) ?? (info["USB Serial Number"] as? String) {
@@ -176,7 +183,9 @@ final class USBDeviceMonitor: ObservableObject {
                     meta.productName = p.trimmingCharacters(in: .whitespacesAndNewlines)
                 }
             }
-            if meta.foundUSB && !meta.serial.isEmpty && !meta.productName.isEmpty {
+            // Stop at the USB device's own IOUSBHostDevice/IOUSBDevice node so we never climb
+            // up to a parent USB Hub / dock and mistakenly inherit the dock's serial number.
+            if isUSBDeviceNode {
                 IOObjectRelease(cur)
                 return meta
             }

@@ -110,6 +110,7 @@ struct HelperStatus: Decodable {
 
 struct HelperReadyFailure: Decodable {
     let ok: Bool
+    let state: String?
     let error: String
 }
 
