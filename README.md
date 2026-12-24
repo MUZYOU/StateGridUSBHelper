@@ -79,3 +79,9 @@ make clean
 - 如需在 Mac 上直接向交换区写入文件，有两种方案：
   1. 在 Windows 电脑上解锁交换区，备份数据后将交换区格式化为 **exFAT**（macOS 与 Windows 原生双向高速读写，永久免费、零第三方驱动，推荐）；
   2. 或在 Mac 上安装 NTFS 可写驱动：macOS 15.4+ 原生 FSKit 扩展（如 Mac App Store 版 **NTFSTool**，免降级系统安全策略）或商业驱动（**Paragon NTFS** / **Tuxera NTFS**），本软件均会自动识别并切换为可读写模式。
+
+---
+
+## 致谢与参考
+
+- 本项目的核心创意与技术方案参考自小红书博主 **zero9fd** 的分享：[告别 UTM 虚拟机！Mac 原生读写国网U盘 🚀 - zero9fd | 小红书](https://www.xiaohongshu.com/discovery/item/6b231aab000000002601242c?source=webshare&xhsshare=pc_web&xsec_token=CBWGSvykhyul4PRMmi99KDEnShuE0g69ar27PS8FxiRoU=&xsec_source=pc_share)
