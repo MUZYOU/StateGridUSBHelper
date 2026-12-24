@@ -80,6 +80,11 @@ make clean
   1. 在 Windows 电脑上解锁交换区，备份数据后将交换区格式化为 **exFAT**（macOS 与 Windows 原生双向高速读写，永久免费、零第三方驱动，推荐）；
   2. 或在 Mac 上安装 NTFS 可写驱动：macOS 15.4+ 原生 FSKit 扩展（如 Mac App Store 版 **NTFSTool**，免降级系统安全策略）或商业驱动（**Paragon NTFS** / **Tuxera NTFS**），本软件均会自动识别并切换为可读写模式。
 
+### 其他 U 盘型号 / 加密方案适配说明
+
+- 本项目当前主要适配常见的北信源 `EdpEDisk v0x0206 / v0x0202` 交换区结构。
+- 如果你的 U 盘属于其他批次、历史版本或不同的加密方案导致无法识别或无法解锁，可以直接基于本仓库源码，使用 **WorkBuddy** 等 AI 编程助手结合应用内置的「导出诊断包」和只读工具 `edp-probe` 分析差异，修改核心引擎代码（主要位于 `core/src/edp_disk.c`、`core/src/edp_crypto.c`、`core/src/edp_helper_main.c`）后，直接运行 `make all` 重新编译打包即可。
+
 ---
 
 ## 致谢与参考
