@@ -90,3 +90,11 @@ make clean
 ## 致谢与参考
 
 - 本项目的核心创意与技术方案参考自小红书博主 **zero9fd** 的分享：[告别 UTM 虚拟机！Mac 原生读写国网U盘 🚀 - zero9fd | 小红书](https://www.xiaohongshu.com/discovery/item/6b231aab000000002601242c?source=webshare&xhsshare=pc_web&xsec_token=CBWGSvykhyul4PRMmi99KDEnShuE0g69ar27PS8FxiRoU=&xsec_source=pc_share)
+
+---
+
+## 开源协议
+
+- 本项目采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源协议发布。
+- 你可以自由使用、学习、修改与重新编译本软件；如基于本项目修改并对外分发，须继续遵循 GPL-3.0 协议开源修改后的源代码。
+- 本软件按“现状”（AS IS）提供，不附带任何明示或暗示的担保；涉及底层加密分区读写前，请务必做好重要文件备份。
