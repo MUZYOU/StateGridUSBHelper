@@ -72,6 +72,12 @@ typedef struct {
 /* Query total size and sector size of a raw macOS disk or regular image file. */
 bool edp_get_device_geometry(int fd, uint64_t *out_disk_bytes, uint32_t *out_sector_size);
 
+/* Verify an open raw disk fd matches the geometry and EDP metadata of `sess`. */
+bool edp_verify_disk_identity(int fd,
+                              const edp_session_t *sess,
+                              char *err_buf,
+                              size_t err_cap);
+
 /*
  * Probe and parse EdpEDisk metadata from an already-opened read-only fd.
  * usb_vid / usb_pid: 4-hex-char strings like "325D" / "6410" (optional, may be NULL).

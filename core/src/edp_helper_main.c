@@ -1,5 +1,6 @@
 #include "edp_crypto.h"
 #include "edp_disk.h"
+#include "edp_hdiutil_util.h"
 #include "edp_http_server.h"
 #include "edp_shadow.h"
 
@@ -55,31 +56,7 @@ static void log_msg(const char *level, const char *fmt, ...) {
 /* ---- JSON string escaping helper ---- */
 
 static void json_escape(const char *src, char *dst, size_t cap) {
-    if (!dst || cap == 0) return;
-    size_t o = 0;
-    if (src) {
-        for (size_t i = 0; src[i] && o + 6 < cap; i++) {
-            unsigned char c = (unsigned char)src[i];
-            if (c == '"' || c == '\\') {
-                dst[o++] = '\\';
-                dst[o++] = (char)c;
-            } else if (c == '\n') {
-                dst[o++] = '\\';
-                dst[o++] = 'n';
-            } else if (c == '\r') {
-                dst[o++] = '\\';
-                dst[o++] = 'r';
-            } else if (c == '\t') {
-                dst[o++] = '\\';
-                dst[o++] = 't';
-            } else if (c < 0x20) {
-                o += (size_t)snprintf(dst + o, cap - o, "\\u%04x", c);
-            } else {
-                dst[o++] = (char)c;
-            }
-        }
-    }
-    dst[o] = '\0';
+    edp_json_escape(src, dst, cap);
 }
 
 /* ---- Subprocess helpers (with optional privilege drop, timeout & cancel-file) ---- */
@@ -368,11 +345,13 @@ static bool hdiutil_attach(const char *url,
                            gid_t gid,
                            const char *cancel_file,
                            pid_t parent_pid,
+                           bool *out_used_root,
                            char out_dev[64],
                            char out_mnt[256],
-                           char err_buf[256]) {
+                           char err_buf[512]) {
     out_dev[0] = '\0';
     out_mnt[0] = '\0';
+    if (out_used_root) *out_used_root = false;
 
     char *argv[16];
     int n = 0;
@@ -396,32 +375,37 @@ static bool hdiutil_attach(const char *url,
     int rc = run_cmd_capture_ex(argv, true, uid, gid, 45, true, cancel_file, parent_pid,
                                 output, sizeof(output));
     if (rc == CMD_RC_CANCELED) {
-        snprintf(err_buf, 256, "挂载操作已取消");
+        snprintf(err_buf, 512, "挂载操作已取消");
         log_msg("WARN", "hdiutil attach canceled by caller/signal");
         return false;
     }
     if (rc != 0 && geteuid() == 0 && uid != 0) {
-        log_msg("WARN", "hdiutil attach as uid=%u failed (rc=%d): %.160s; retrying as root",
-                (unsigned)uid, rc, output);
+        char short_retry[161];
+        edp_utf8_safe_copy(output, short_retry, sizeof(short_retry));
+        log_msg("WARN", "hdiutil attach as uid=%u failed (rc=%d): %s; retrying as root",
+                (unsigned)uid, rc, short_retry);
         /* Remove any partial shadow file left by the failed uid attempt before retrying as root */
         if (!readonly && shadow_path && shadow_path[0]) {
             unlink(shadow_path);
         }
+        if (out_used_root) *out_used_root = true;
         rc = run_cmd_capture_ex(argv, false, 0, 0, 45, true, cancel_file, parent_pid,
                                 output, sizeof(output));
     }
     if (rc == CMD_RC_CANCELED) {
-        snprintf(err_buf, 256, "挂载操作已取消");
+        snprintf(err_buf, 512, "挂载操作已取消");
         log_msg("WARN", "hdiutil attach (root retry) canceled by caller/signal");
         return false;
     }
     if (rc == CMD_RC_TIMEOUT) {
-        snprintf(err_buf, 256, "挂载虚拟卷超时（hdiutil 响应超时），请确认 U 盘连接稳定后重试");
+        snprintf(err_buf, 512, "挂载虚拟卷超时（hdiutil 响应超时），请确认 U 盘连接稳定后重试");
         log_msg("ERROR", "hdiutil attach timed out after 45s");
         return false;
     }
     if (rc != 0) {
-        snprintf(err_buf, 256, "挂载虚拟卷失败 (hdiutil rc=%d): %.160s", rc, output);
+        char short_out[161];
+        edp_utf8_safe_copy(output, short_out, sizeof(short_out));
+        snprintf(err_buf, 512, "挂载虚拟卷失败 (hdiutil rc=%d): %s", rc, short_out);
         log_msg("ERROR", "hdiutil attach failed rc=%d out=%s", rc, output);
         return false;
     }
@@ -501,39 +485,92 @@ static void detect_busy_processes(const char *mount_point, char *out_names, size
     }
 }
 
-static bool hdiutil_detach_with_retry(const char *dev,
-                                      const char *mount_point,
-                                      uid_t uid,
-                                      gid_t gid,
-                                      char err_buf[256]) {
-    if (!dev || !dev[0]) return true;
-    char output[1024];
-    for (int attempt = 0; attempt < 6; attempt++) {
-        sync();
-        char *argv[] = {"/usr/bin/hdiutil", "detach", (char *)dev, NULL};
-        int rc = run_cmd_capture_ex(argv, true, uid, gid, 15, false, NULL, 0, output, sizeof(output));
-        if (rc != 0 && geteuid() == 0 && uid != 0) {
-            rc = run_cmd_capture_ex(argv, false, 0, 0, 15, false, NULL, 0, output, sizeof(output));
+enum {
+    HDI_IMAGE_UNKNOWN  = -1,
+    HDI_IMAGE_DETACHED = 0,
+    HDI_IMAGE_ATTACHED = 1
+};
+
+static int query_hdiutil_image_state(const char *match_token,
+                                     bool attached_as_root,
+                                     uid_t uid,
+                                     gid_t gid,
+                                     char *out_dev,
+                                     size_t dev_cap,
+                                     char *out_mnt,
+                                     size_t mnt_cap) {
+    if (out_dev && dev_cap > 0) out_dev[0] = '\0';
+    if (out_mnt && mnt_cap > 0) out_mnt[0] = '\0';
+    if (!match_token || !match_token[0]) return HDI_IMAGE_UNKNOWN;
+
+    const size_t buf_cap = 65536;
+    char *buf = (char *)malloc(buf_cap);
+    if (!buf) return HDI_IMAGE_UNKNOWN;
+
+    char *argv[] = {"/usr/bin/hdiutil", "info", NULL};
+    int rc = run_cmd_capture_ex(argv, !attached_as_root, uid, gid, 5, false, NULL, 0, buf, buf_cap);
+    if (rc == 0 && edp_parse_hdiutil_info(buf, match_token, out_dev, dev_cap, out_mnt, mnt_cap)) {
+        free(buf);
+        return HDI_IMAGE_ATTACHED;
+    }
+    bool primary_ok = (rc == 0 && strlen(buf) < buf_cap - 2);
+
+    if (geteuid() == 0 && uid != 0) {
+        int rc2 = run_cmd_capture_ex(argv, attached_as_root, uid, gid, 5, false, NULL, 0, buf, buf_cap);
+        if (rc2 == 0 && edp_parse_hdiutil_info(buf, match_token, out_dev, dev_cap, out_mnt, mnt_cap)) {
+            free(buf);
+            return HDI_IMAGE_ATTACHED;
         }
-        if (rc == 0) return true;
-        log_msg("WARN", "hdiutil detach attempt %d failed (rc=%d): %s", attempt + 1, rc, output);
-        if (attempt == 0 && mount_point && mount_point[0]) {
-            disable_spotlight_for_volume(mount_point);
-        }
-        usleep(500000);
+        bool alt_ok = (rc2 == 0 && strlen(buf) < buf_cap - 2);
+        free(buf);
+        if (!primary_ok || !alt_ok) return HDI_IMAGE_UNKNOWN;
+        return HDI_IMAGE_DETACHED;
     }
 
-    char busy[128] = {0};
-    detect_busy_processes(mount_point, busy, sizeof(busy));
-    if (busy[0]) {
-        log_msg("WARN", "Volume %s busy processes: %s", mount_point ? mount_point : "", busy);
-        snprintf(err_buf, 256,
-                 "卸载交换区失败（卷正被占用，可能占用进程：%s），请先关闭相关窗口或文件后再重试",
-                 busy);
-    } else {
-        snprintf(err_buf, 256, "卸载交换区失败，请先关闭正在使用交换区文件的应用后再重试");
+    free(buf);
+    return primary_ok ? HDI_IMAGE_DETACHED : HDI_IMAGE_UNKNOWN;
+}
+
+static void extract_url_token(const char *url, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!url || !url[0]) return;
+
+    const char *scheme = strstr(url, "://");
+    const char *slash = scheme ? strchr(scheme + 3, '/') : NULL;
+    if (slash && slash[1] != '\0') {
+        const char *tok_start = slash + 1;
+        const char *tok_end = strchr(tok_start, '/');
+        if (tok_end && tok_end > tok_start) {
+            size_t len = (size_t)(tok_end - tok_start);
+            if (len < cap) {
+                memcpy(out, tok_start, len);
+                out[len] = '\0';
+                return;
+            }
+        }
     }
-    return false;
+    snprintf(out, cap, "%s", url);
+}
+
+static void format_bytes_human(uint64_t bytes, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (bytes == 0) {
+        snprintf(out, cap, "0 B");
+        return;
+    }
+    static const char *units[] = {"B", "KB", "MB", "GB", "TB"};
+    double v = (double)bytes;
+    int idx = 0;
+    while (v >= 1024.0 && idx < 4) {
+        v /= 1024.0;
+        idx++;
+    }
+    if (idx == 0) {
+        snprintf(out, cap, "%llu B", (unsigned long long)bytes);
+    } else {
+        snprintf(out, cap, "%.1f %s", v, units[idx]);
+    }
 }
 
 /* Unmount any sibling partitions on the same physical disk (e.g. /dev/disk5s1 启动区) before O_RDWR */
@@ -548,9 +585,13 @@ static void unmount_physical_siblings(const char *rdisk_path) {
     } else {
         return; /* Regular test image file, nothing to unmount */
     }
+    if (access(whole, F_OK) != 0) {
+        log_msg("INFO", "Physical disk %s already absent; skipping diskutil unmountDisk", whole);
+        return;
+    }
     char out[512];
     char *argv[] = {"/usr/sbin/diskutil", "unmountDisk", whole, NULL};
-    int rc = run_cmd_capture(argv, false, 0, 0, out, sizeof(out));
+    int rc = run_cmd_capture_ex(argv, false, 0, 0, 10, false, NULL, 0, out, sizeof(out));
     log_msg("INFO", "diskutil unmountDisk %s -> rc=%d", whole, rc);
 }
 
@@ -711,35 +752,172 @@ static void write_file_owned(const char *path, const char *content, uid_t uid, g
 
 typedef struct {
     pthread_mutex_t mu;
+    pthread_cond_t eject_cond;
     edp_session_t sess;
     edp_http_server_t *http;
     char disk_path[256];
     char virtual_dev[64];
     char mount_point[256];
+    char image_url[256];
+    char image_token[80];
     char shadow_dir[256];
     char shadow_path[300];
     bool effective_readonly;
+    bool attached_as_root;
+    bool hdiutil_info_verified;
+    bool externally_ejected;
+    bool physical_missing;
     char ro_reason[192];
     uid_t caller_uid;
     gid_t caller_gid;
 
-    char state[32]; /* "mounted", "ejecting", "committing", "commit_failed", "ejected", "error" */
-    char last_error[256];
+    char state[32]; /* "mounted", "ejecting", "committing", "commit_failed", "ejected", "aborted", "error" */
+    char last_error[512];
     uint64_t initial_free_bytes;
     uint64_t peak_written_bytes;
+    uint64_t last_dirty_bytes;
     uint64_t commit_done_bytes;
     uint64_t commit_total_bytes;
     uint64_t committed_bytes;
+    uint64_t auto_ejected_at_ms;
+    uint64_t ejected_delivered_at_ms;
+    bool ejected_delivered;
+    bool aborted;
     bool virtual_detached;
     bool eject_in_progress;
+    int active_workers;
     bool should_exit;
 } daemon_ctx_t;
+
+static bool detach_virtual_image(daemon_ctx_t *ctx,
+                                 bool force,
+                                 bool *out_already_detached,
+                                 char err_buf[512]) {
+    if (out_already_detached) *out_already_detached = false;
+    if (err_buf) err_buf[0] = '\0';
+
+    char vdev[64], mnt[256], token[80];
+    bool attached_as_root, info_verified;
+    uid_t uid;
+    gid_t gid;
+
+    pthread_mutex_lock(&ctx->mu);
+    snprintf(vdev, sizeof(vdev), "%s", ctx->virtual_dev);
+    snprintf(mnt, sizeof(mnt), "%s", ctx->mount_point);
+    snprintf(token, sizeof(token), "%s", ctx->image_token);
+    attached_as_root = ctx->attached_as_root;
+    info_verified = ctx->hdiutil_info_verified;
+    uid = ctx->caller_uid;
+    gid = ctx->caller_gid;
+    pthread_mutex_unlock(&ctx->mu);
+
+    char target_dev[64];
+    char target_mnt[256];
+    snprintf(target_dev, sizeof(target_dev), "%s", vdev);
+    snprintf(target_mnt, sizeof(target_mnt), "%s", mnt);
+
+    if (info_verified && token[0]) {
+        char info_dev[64] = {0};
+        char info_mnt[256] = {0};
+        int st = query_hdiutil_image_state(token, attached_as_root, uid, gid,
+                                           info_dev, sizeof(info_dev), info_mnt, sizeof(info_mnt));
+        if (st == HDI_IMAGE_DETACHED) {
+            log_msg("INFO", "Virtual image already detached according to hdiutil info (skipping detach of %s)", vdev);
+            if (out_already_detached) *out_already_detached = true;
+            return true;
+        }
+        if (st == HDI_IMAGE_ATTACHED) {
+            if (info_dev[0]) snprintf(target_dev, sizeof(target_dev), "%s", info_dev);
+            snprintf(target_mnt, sizeof(target_mnt), "%s", info_mnt);
+        }
+    } else if (vdev[0] && access(vdev, F_OK) != 0 && errno == ENOENT) {
+        log_msg("INFO", "Virtual device %s no longer exists (ENOENT); treating as already detached", vdev);
+        if (out_already_detached) *out_already_detached = true;
+        return true;
+    }
+
+    if (!target_dev[0]) {
+        return true;
+    }
+
+    char output[1024];
+    int max_attempts = force ? 2 : 6;
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
+        sync();
+        char *argv[] = {"/usr/bin/hdiutil", "detach", target_dev, NULL};
+        int rc = run_cmd_capture_ex(argv, !attached_as_root, uid, gid, 15, false, NULL, 0,
+                                    output, sizeof(output));
+        if (rc != 0 && geteuid() == 0 && uid != 0) {
+            rc = run_cmd_capture_ex(argv, attached_as_root, uid, gid, 15, false, NULL, 0,
+                                    output, sizeof(output));
+        }
+        if (rc == 0) return true;
+        log_msg("WARN", "hdiutil detach %s attempt %d failed (rc=%d): %s",
+                target_dev, attempt + 1, rc, output);
+
+        if (info_verified && token[0]) {
+            int st = query_hdiutil_image_state(token, attached_as_root, uid, gid,
+                                               NULL, 0, NULL, 0);
+            if (st == HDI_IMAGE_DETACHED) {
+                log_msg("INFO", "Virtual image detached externally during retry");
+                if (out_already_detached) *out_already_detached = true;
+                return true;
+            }
+        } else if (access(target_dev, F_OK) != 0 && errno == ENOENT) {
+            log_msg("INFO", "Virtual device %s disappeared during retry", target_dev);
+            if (out_already_detached) *out_already_detached = true;
+            return true;
+        }
+
+        if (attempt == 0 && target_mnt[0] && !force) {
+            disable_spotlight_for_volume(target_mnt);
+        }
+        usleep(500000);
+    }
+
+    if (force) {
+        char *fargv[] = {"/usr/bin/hdiutil", "detach", "-force", target_dev, NULL};
+        int rc = run_cmd_capture_ex(fargv, !attached_as_root, uid, gid, 15, false, NULL, 0,
+                                    output, sizeof(output));
+        if (rc != 0 && geteuid() == 0 && uid != 0) {
+            rc = run_cmd_capture_ex(fargv, attached_as_root, uid, gid, 15, false, NULL, 0,
+                                    output, sizeof(output));
+        }
+        if (rc == 0) return true;
+        log_msg("WARN", "hdiutil detach -force %s failed (rc=%d): %s", target_dev, rc, output);
+        if (info_verified && token[0]) {
+            if (query_hdiutil_image_state(token, attached_as_root, uid, gid,
+                                          NULL, 0, NULL, 0) == HDI_IMAGE_DETACHED) {
+                if (out_already_detached) *out_already_detached = true;
+                return true;
+            }
+        } else if (access(target_dev, F_OK) != 0 && errno == ENOENT) {
+            if (out_already_detached) *out_already_detached = true;
+            return true;
+        }
+    }
+
+    char busy[128] = {0};
+    detect_busy_processes(target_mnt, busy, sizeof(busy));
+    if (err_buf) {
+        if (busy[0]) {
+            log_msg("WARN", "Volume %s busy processes: %s", target_mnt, busy);
+            snprintf(err_buf, 512,
+                     "卸载交换区失败（卷正被占用，可能占用进程：%s），请先关闭相关窗口或文件后再重试",
+                     busy);
+        } else {
+            snprintf(err_buf, 512, "卸载交换区失败，请先关闭正在使用交换区文件的应用后再重试");
+        }
+    }
+    return false;
+}
 
 static void on_commit_progress(uint64_t done, uint64_t total, void *arg) {
     daemon_ctx_t *ctx = (daemon_ctx_t *)arg;
     pthread_mutex_lock(&ctx->mu);
     ctx->commit_done_bytes = done;
     ctx->commit_total_bytes = total;
+    ctx->last_dirty_bytes = total;
     pthread_mutex_unlock(&ctx->mu);
 }
 
@@ -748,6 +926,7 @@ static void format_status_json(daemon_ctx_t *ctx, char *out, size_t cap) {
     uint64_t total_bytes = ctx->sess.share.partition_size;
     uint64_t free_bytes = 0;
     uint64_t written_bytes = ctx->committed_bytes;
+    uint64_t dirty_bytes = ctx->last_dirty_bytes;
     uint64_t read_bytes = ctx->http ? edp_http_server_bytes_read(ctx->http) : 0;
 
     if (strcmp(ctx->state, "mounted") == 0 && ctx->mount_point[0]) {
@@ -762,8 +941,12 @@ static void format_status_json(daemon_ctx_t *ctx, char *out, size_t cap) {
         }
         if (!ctx->effective_readonly && ctx->shadow_path[0]) {
             edp_shadow_stats_t st;
-            if (edp_shadow_get_stats(ctx->shadow_path, &st) && st.dirty_bytes > written_bytes) {
-                written_bytes = st.dirty_bytes;
+            if (edp_shadow_get_stats(ctx->shadow_path, &st)) {
+                ctx->last_dirty_bytes = st.dirty_bytes;
+                dirty_bytes = st.dirty_bytes;
+                if (st.dirty_bytes > written_bytes) {
+                    written_bytes = st.dirty_bytes;
+                }
             }
         }
         if (written_bytes > ctx->peak_written_bytes) {
@@ -771,9 +954,22 @@ static void format_status_json(daemon_ctx_t *ctx, char *out, size_t cap) {
         } else {
             written_bytes = ctx->peak_written_bytes;
         }
+    } else if (strcmp(ctx->state, "ejecting") == 0 ||
+               strcmp(ctx->state, "committing") == 0 ||
+               strcmp(ctx->state, "commit_failed") == 0) {
+        uint64_t pending = ctx->commit_total_bytes ? ctx->commit_total_bytes : ctx->last_dirty_bytes;
+        if (pending == 0 && !ctx->effective_readonly && ctx->shadow_path[0]) {
+            edp_shadow_stats_t st;
+            if (edp_shadow_get_stats(ctx->shadow_path, &st)) {
+                pending = st.dirty_bytes;
+                ctx->last_dirty_bytes = pending;
+            }
+        }
+        dirty_bytes = pending;
+        written_bytes = (pending > ctx->peak_written_bytes) ? pending : ctx->peak_written_bytes;
     }
 
-    char esc_mnt[512], esc_dev[128], esc_err[512], esc_ro[384], esc_disk[512];
+    char esc_mnt[512], esc_dev[128], esc_err[1024], esc_ro[384], esc_disk[512];
     json_escape(ctx->mount_point, esc_mnt, sizeof(esc_mnt));
     json_escape(ctx->virtual_dev, esc_dev, sizeof(esc_dev));
     json_escape(ctx->last_error, esc_err, sizeof(esc_err));
@@ -785,6 +981,7 @@ static void format_status_json(daemon_ctx_t *ctx, char *out, size_t cap) {
              "{\"ok\":%s,\"state\":\"%s\",\"disk\":\"%s\",\"virtual_dev\":\"%s\","
              "\"mount_point\":\"%s\",\"fs_type\":\"%s\",\"encrypt_mode\":\"%s\","
              "\"format_version\":\"0x%04x\",\"read_only\":%s,\"ro_reason\":\"%s\","
+             "\"externally_ejected\":%s,\"physical_missing\":%s,\"dirty_bytes\":%llu,"
              "\"total_bytes\":%llu,\"free_bytes\":%llu,\"written_bytes\":%llu,"
              "\"read_bytes\":%llu,\"commit_done_bytes\":%llu,\"commit_total_bytes\":%llu,"
              "\"committed_bytes\":%llu,\"error\":\"%s\"}\n",
@@ -798,6 +995,9 @@ static void format_status_json(daemon_ctx_t *ctx, char *out, size_t cap) {
              ctx->sess.meta.format_version,
              ctx->effective_readonly ? "true" : "false",
              esc_ro,
+             ctx->externally_ejected ? "true" : "false",
+             ctx->physical_missing ? "true" : "false",
+             (unsigned long long)dirty_bytes,
              (unsigned long long)total_bytes,
              (unsigned long long)free_bytes,
              (unsigned long long)written_bytes,
@@ -809,107 +1009,284 @@ static void format_status_json(daemon_ctx_t *ctx, char *out, size_t cap) {
     pthread_mutex_unlock(&ctx->mu);
 }
 
-static bool perform_safe_eject(daemon_ctx_t *ctx, char err_buf[256]) {
+static bool perform_safe_eject(daemon_ctx_t *ctx,
+                               char (*candidates)[256],
+                               int num_candidates,
+                               bool is_auto,
+                               char err_buf[512]) {
+    if (err_buf) err_buf[0] = '\0';
+
+    char orig_disk_path[256];
+    char vdev[64];
+    char mnt[256];
+    char token[80];
+    char shadow_path[300];
+    char shadow_dir[256];
+    bool effective_ro;
+    bool already_detached;
+    bool attached_as_root;
+    bool info_verified;
+    uid_t uid;
+    gid_t gid;
+
     pthread_mutex_lock(&ctx->mu);
-    if (strcmp(ctx->state, "ejected") == 0) {
+    if (strcmp(ctx->state, "ejected") == 0 || strcmp(ctx->state, "aborted") == 0) {
         pthread_mutex_unlock(&ctx->mu);
         return true;
     }
     if (ctx->eject_in_progress) {
         pthread_mutex_unlock(&ctx->mu);
-        snprintf(err_buf, 256, "正在安全退出中，请稍候...");
+        if (err_buf) snprintf(err_buf, 512, "正在安全退出中，请稍候...");
         return false;
     }
     ctx->eject_in_progress = true;
-    bool already_detached = ctx->virtual_detached;
+    already_detached = ctx->virtual_detached;
+    snprintf(orig_disk_path, sizeof(orig_disk_path), "%s", ctx->disk_path);
+    snprintf(vdev, sizeof(vdev), "%s", ctx->virtual_dev);
+    snprintf(mnt, sizeof(mnt), "%s", ctx->mount_point);
+    snprintf(token, sizeof(token), "%s", ctx->image_token);
+    snprintf(shadow_path, sizeof(shadow_path), "%s", ctx->shadow_path);
+    snprintf(shadow_dir, sizeof(shadow_dir), "%s", ctx->shadow_dir);
+    effective_ro = ctx->effective_readonly;
+    attached_as_root = ctx->attached_as_root;
+    info_verified = ctx->hdiutil_info_verified;
+    uid = ctx->caller_uid;
+    gid = ctx->caller_gid;
     snprintf(ctx->state, sizeof(ctx->state), already_detached ? "committing" : "ejecting");
     ctx->last_error[0] = '\0';
     pthread_mutex_unlock(&ctx->mu);
 
-    log_msg("INFO", "Safe eject requested (ro=%d, detached=%d, mnt=%s, vdev=%s)",
-            ctx->effective_readonly ? 1 : 0, already_detached ? 1 : 0,
-            ctx->mount_point, ctx->virtual_dev);
+    log_msg("INFO", "Safe eject requested (auto=%d, ro=%d, detached=%d, mnt=%s, vdev=%s)",
+            is_auto ? 1 : 0, effective_ro ? 1 : 0, already_detached ? 1 : 0, mnt, vdev);
 
-    /* Phase A: Clean macOS dotfiles, detach virtual hdiutil disk, stop HTTP server.
-     * Skipped when retrying a failed physical-disk commit so shadow data can be safely retried. */
+    /* Phase A: Verify attachment state, clean dotfiles (only if mounted & physical disk present),
+     * detach virtual hdiutil disk, and stop HTTP server. */
     if (!already_detached) {
-        if (!ctx->effective_readonly && ctx->mount_point[0]) {
-            log_msg("INFO", "Cleaning macOS dotfiles from %s", ctx->mount_point);
-            clean_macos_dotfiles(ctx->mount_point);
-            sync();
+        bool was_already_detached = false;
+        char active_mnt[256];
+        snprintf(active_mnt, sizeof(active_mnt), "%s", mnt);
+
+        if (info_verified && token[0]) {
+            char info_dev[64] = {0};
+            char info_mnt[256] = {0};
+            int st = query_hdiutil_image_state(token, attached_as_root, uid, gid,
+                                               info_dev, sizeof(info_dev), info_mnt, sizeof(info_mnt));
+            if (st == HDI_IMAGE_DETACHED) {
+                was_already_detached = true;
+                log_msg("INFO", "Virtual image already detached before Phase A cleanup");
+            } else if (st == HDI_IMAGE_ATTACHED) {
+                snprintf(active_mnt, sizeof(active_mnt), "%s", info_mnt);
+            }
+        } else {
+            struct statfs sfs;
+            bool mnt_ok = (active_mnt[0] != '\0' &&
+                           statfs(active_mnt, &sfs) == 0 &&
+                           strcmp(sfs.f_mntonname, active_mnt) == 0);
+            bool dev_ok = (vdev[0] != '\0' && access(vdev, F_OK) == 0);
+            if (!mnt_ok && !dev_ok) {
+                was_already_detached = true;
+                log_msg("INFO", "Virtual mount and dev node absent before Phase A cleanup");
+            } else if (!mnt_ok) {
+                active_mnt[0] = '\0';
+            }
         }
 
-        if (!hdiutil_detach_with_retry(ctx->virtual_dev, ctx->mount_point,
-                                       ctx->caller_uid, ctx->caller_gid, err_buf)) {
-            pthread_mutex_lock(&ctx->mu);
-            snprintf(ctx->state, sizeof(ctx->state), "mounted");
-            snprintf(ctx->last_error, sizeof(ctx->last_error), "%s", err_buf);
-            ctx->eject_in_progress = false;
-            pthread_mutex_unlock(&ctx->mu);
-            return false;
+        if (!was_already_detached) {
+            bool phys_ok = (strncmp(orig_disk_path, "/dev/", 5) != 0 ||
+                            access(orig_disk_path, F_OK) == 0);
+            if (!effective_ro && active_mnt[0] != '\0' && phys_ok) {
+                log_msg("INFO", "Cleaning macOS dotfiles from %s", active_mnt);
+                clean_macos_dotfiles(active_mnt);
+                sync();
+            } else if (!phys_ok) {
+                log_msg("WARN", "Physical disk %s absent; skipping dotfile cleanup on %s",
+                        orig_disk_path, active_mnt);
+            }
+
+            if (!detach_virtual_image(ctx, false, &was_already_detached, err_buf)) {
+                pthread_mutex_lock(&ctx->mu);
+                snprintf(ctx->state, sizeof(ctx->state), "mounted");
+                snprintf(ctx->last_error, sizeof(ctx->last_error), "%s", err_buf);
+                ctx->eject_in_progress = false;
+                pthread_cond_broadcast(&ctx->eject_cond);
+                pthread_mutex_unlock(&ctx->mu);
+                return false;
+            }
         }
 
+        edp_http_server_t *http_to_stop = NULL;
         pthread_mutex_lock(&ctx->mu);
+        if (was_already_detached) {
+            ctx->externally_ejected = true;
+        }
         ctx->virtual_detached = true;
         ctx->virtual_dev[0] = '\0';
         ctx->mount_point[0] = '\0';
+        http_to_stop = ctx->http;
+        ctx->http = NULL;
         pthread_mutex_unlock(&ctx->mu);
 
-        if (ctx->http) {
-            edp_http_server_stop(ctx->http);
-            ctx->http = NULL;
+        if (http_to_stop) {
+            edp_http_server_stop(http_to_stop);
         }
     }
 
     /* Phase B: Commit encrypted dirty sectors back to physical USB if writable */
     uint64_t committed = 0;
     bool siblings_unmounted = false;
-    if (!ctx->effective_readonly && ctx->shadow_path[0]) {
+    if (!effective_ro && shadow_path[0]) {
         edp_shadow_stats_t st;
-        bool has_stats = edp_shadow_get_stats(ctx->shadow_path, &st);
+        bool has_stats = edp_shadow_get_stats(shadow_path, &st);
         log_msg("INFO", "Shadow stats after detach: ok=%d dirty_sectors=%llu dirty_bytes=%llu",
                 has_stats ? 1 : 0,
                 (unsigned long long)st.dirty_sectors,
                 (unsigned long long)st.dirty_bytes);
 
-        if (has_stats && st.dirty_sectors > 0) {
-            pthread_mutex_lock(&ctx->mu);
-            snprintf(ctx->state, sizeof(ctx->state), "committing");
-            ctx->commit_done_bytes = 0;
-            ctx->commit_total_bytes = st.dirty_bytes;
-            pthread_mutex_unlock(&ctx->mu);
-
-            /* Close RO fd and unmount sibling partitions (e.g. 启动区) to avoid EBUSY */
-            if (ctx->sess.fd >= 0) {
-                close(ctx->sess.fd);
-                ctx->sess.fd = -1;
-            }
-            unmount_physical_siblings(ctx->disk_path);
-            siblings_unmounted = true;
-
-            int rw_fd = open(ctx->disk_path, O_RDWR);
-            if (rw_fd < 0) {
-                int saved_errno = errno;
-                if (saved_errno == EPERM) {
-                    snprintf(err_buf, 256,
-                             "系统拦截了物理 U 盘写入权限（Operation not permitted）。您的修改仍保留在本地加密缓存中尚未丢失；请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」重新确认授权后，再次点击「安全退出」重试落盘。");
-                } else {
-                    snprintf(err_buf, 256,
-                             "以写入模式打开物理设备失败 (%s): %s。修改仍保留在本地缓存中，请检查连接后重试安全退出。",
-                             ctx->disk_path, strerror(saved_errno));
-                }
-                log_msg("ERROR", "open(%s, O_RDWR) failed: %s", ctx->disk_path, strerror(saved_errno));
+        if (!has_stats) {
+            if (access(shadow_path, F_OK) == 0) {
+                snprintf(err_buf, 512,
+                         "临时缓存文件（exchange.shadow）无法读取或校验失败，已保留现场未删除。请导出诊断包排查，或确认无需保留改动后点击「放弃缓存并结束」。");
+                log_msg("ERROR", "Shadow file exists but edp_shadow_get_stats failed: %s", shadow_path);
                 pthread_mutex_lock(&ctx->mu);
                 snprintf(ctx->state, sizeof(ctx->state), "commit_failed");
                 snprintf(ctx->last_error, sizeof(ctx->last_error), "%s", err_buf);
                 ctx->eject_in_progress = false;
+                pthread_cond_broadcast(&ctx->eject_cond);
+                pthread_mutex_unlock(&ctx->mu);
+                return false;
+            }
+            log_msg("INFO", "Shadow file %s does not exist; proceeding as zero dirty data", shadow_path);
+        }
+
+        if (has_stats && st.dirty_sectors > 0) {
+            edp_session_t sess_snap;
+            pthread_mutex_lock(&ctx->mu);
+            snprintf(ctx->state, sizeof(ctx->state), "committing");
+            ctx->commit_done_bytes = 0;
+            ctx->commit_total_bytes = st.dirty_bytes;
+            ctx->last_dirty_bytes = st.dirty_bytes;
+            if (ctx->sess.fd >= 0) {
+                close(ctx->sess.fd);
+                ctx->sess.fd = -1;
+            }
+            sess_snap = ctx->sess;
+            pthread_cond_broadcast(&ctx->eject_cond);
+            pthread_mutex_unlock(&ctx->mu);
+
+            /* Build deduplicated candidate list: original path first, then caller-supplied candidates */
+            char cands[9][256];
+            int ncand = 0;
+            if (orig_disk_path[0]) {
+                snprintf(cands[ncand++], 256, "%s", orig_disk_path);
+            }
+            if (candidates) {
+                for (int i = 0; i < num_candidates && ncand < 9; i++) {
+                    if (!candidates[i][0]) continue;
+                    bool dup = false;
+                    for (int j = 0; j < ncand; j++) {
+                        if (strcmp(cands[j], candidates[i]) == 0) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        snprintf(cands[ncand++], 256, "%s", candidates[i]);
+                    }
+                }
+            }
+
+            char matched_path[256] = {0};
+            bool saw_eperm = false;
+            bool saw_mismatch = false;
+            int last_open_errno = ENOENT;
+
+            for (int i = 0; i < ncand; i++) {
+                int ro_fd = open(cands[i], O_RDONLY);
+                if (ro_fd < 0) {
+                    int e = errno;
+                    if (e == EPERM) saw_eperm = true;
+                    last_open_errno = e;
+                    log_msg("WARN", "Candidate %s open(O_RDONLY) failed: %s", cands[i], strerror(e));
+                    continue;
+                }
+                char id_err[256] = {0};
+                bool match = edp_verify_disk_identity(ro_fd, &sess_snap, id_err, sizeof(id_err));
+                close(ro_fd);
+                if (match) {
+                    snprintf(matched_path, sizeof(matched_path), "%s", cands[i]);
+                    break;
+                }
+                saw_mismatch = true;
+                log_msg("WARN", "Candidate %s rejected by identity check: %s", cands[i], id_err);
+            }
+
+            if (!matched_path[0]) {
+                char human[64];
+                format_bytes_human(st.dirty_bytes, human, sizeof(human));
+                if (saw_eperm) {
+                    snprintf(err_buf, 512,
+                             "系统拦截了物理 U 盘读取权限（Operation not permitted）。仍有 %s 未同步修改保留在本地加密缓存中；请在「完全磁盘访问权限」重新确认授权后点击「重试同步落盘」。",
+                             human);
+                } else if (saw_mismatch) {
+                    snprintf(err_buf, 512,
+                             "未找到与当前会话匹配的原物理 U 盘（已拒绝写入其他 U 盘）。仍有 %s 未同步数据保留在本地缓存中；请重新插回原 U 盘后点击「重试同步落盘」，或点击「放弃缓存并结束」。",
+                             human);
+                } else {
+                    snprintf(err_buf, 512,
+                             "物理 U 盘已被推出或拔出（%s），仍有 %s 待同步数据保留在本地加密缓存中（若未改动文件可能仅含系统元数据）。请重新插入该 U 盘后点击「重试同步落盘」，或点击「放弃缓存并结束」。",
+                             strerror(last_open_errno), human);
+                }
+                log_msg("ERROR", "No matching physical disk found for commit (%s)", err_buf);
+                pthread_mutex_lock(&ctx->mu);
+                snprintf(ctx->state, sizeof(ctx->state), "commit_failed");
+                snprintf(ctx->last_error, sizeof(ctx->last_error), "%s", err_buf);
+                ctx->physical_missing = !saw_eperm;
+                ctx->eject_in_progress = false;
+                pthread_cond_broadcast(&ctx->eject_cond);
                 pthread_mutex_unlock(&ctx->mu);
                 return false;
             }
 
-            bool ok = edp_shadow_commit_to_disk(ctx->shadow_path, rw_fd, &ctx->sess,
+            if (strcmp(matched_path, orig_disk_path) != 0) {
+                log_msg("INFO", "Relocated physical disk for commit: %s -> %s", orig_disk_path, matched_path);
+                pthread_mutex_lock(&ctx->mu);
+                snprintf(ctx->disk_path, sizeof(ctx->disk_path), "%s", matched_path);
+                snprintf(ctx->sess.meta.device_path, sizeof(ctx->sess.meta.device_path), "%s", matched_path);
+                ctx->physical_missing = false;
+                sess_snap = ctx->sess;
+                pthread_mutex_unlock(&ctx->mu);
+            } else {
+                pthread_mutex_lock(&ctx->mu);
+                ctx->physical_missing = false;
+                pthread_mutex_unlock(&ctx->mu);
+            }
+
+            /* Unmount sibling partitions (e.g. 启动区) to avoid EBUSY before O_RDWR */
+            unmount_physical_siblings(matched_path);
+            siblings_unmounted = true;
+
+            int rw_fd = open(matched_path, O_RDWR);
+            if (rw_fd < 0) {
+                int saved_errno = errno;
+                if (saved_errno == EPERM) {
+                    snprintf(err_buf, 512,
+                             "系统拦截了物理 U 盘写入权限（Operation not permitted）。您的修改仍保留在本地加密缓存中尚未丢失；请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」重新确认授权后，再次点击「重试同步落盘」。");
+                } else {
+                    snprintf(err_buf, 512,
+                             "以写入模式打开物理设备失败 (%s): %s。修改仍保留在本地缓存中，请检查连接后重试同步落盘。",
+                             matched_path, strerror(saved_errno));
+                }
+                log_msg("ERROR", "open(%s, O_RDWR) failed: %s", matched_path, strerror(saved_errno));
+                pthread_mutex_lock(&ctx->mu);
+                snprintf(ctx->state, sizeof(ctx->state), "commit_failed");
+                snprintf(ctx->last_error, sizeof(ctx->last_error), "%s", err_buf);
+                ctx->physical_missing = (saved_errno == ENOENT || saved_errno == ENXIO || saved_errno == ENODEV);
+                ctx->eject_in_progress = false;
+                pthread_cond_broadcast(&ctx->eject_cond);
+                pthread_mutex_unlock(&ctx->mu);
+                return false;
+            }
+
+            bool ok = edp_shadow_commit_to_disk(shadow_path, rw_fd, &sess_snap,
                                                 on_commit_progress, ctx,
-                                                &committed, err_buf, 256);
+                                                &committed, err_buf, 512);
             close(rw_fd);
             if (!ok) {
                 log_msg("ERROR", "Shadow commit failed: %s", err_buf);
@@ -917,78 +1294,243 @@ static bool perform_safe_eject(daemon_ctx_t *ctx, char err_buf[256]) {
                 snprintf(ctx->state, sizeof(ctx->state), "commit_failed");
                 snprintf(ctx->last_error, sizeof(ctx->last_error), "%s", err_buf);
                 ctx->eject_in_progress = false;
+                pthread_cond_broadcast(&ctx->eject_cond);
                 pthread_mutex_unlock(&ctx->mu);
                 return false;
             }
             log_msg("INFO", "Committed %llu encrypted bytes back to %s",
-                    (unsigned long long)committed, ctx->disk_path);
+                    (unsigned long long)committed, matched_path);
         }
     }
 
-    /* Phase C: Always unmount physical sibling partitions (e.g. FAT 启动区) so unplugging
-     * never triggers macOS "Disk Not Ejected Properly", while keeping /dev/diskN attached
-     * for instant re-unlock without replugging. */
+    /* Phase C: Always unmount physical sibling partitions (e.g. FAT 启动区) if still present,
+     * keeping /dev/diskN attached for instant re-unlock without replugging. */
+    char final_disk_path[256];
+    pthread_mutex_lock(&ctx->mu);
     if (ctx->sess.fd >= 0) {
         close(ctx->sess.fd);
         ctx->sess.fd = -1;
     }
+    snprintf(final_disk_path, sizeof(final_disk_path), "%s", ctx->disk_path);
+    pthread_mutex_unlock(&ctx->mu);
+
     if (!siblings_unmounted) {
-        unmount_physical_siblings(ctx->disk_path);
+        unmount_physical_siblings(final_disk_path);
     }
 
     /* Securely delete shadow file & temp dir once commit succeeded (or nothing to commit) */
-    if (ctx->shadow_path[0]) {
-        edp_shadow_secure_delete(ctx->shadow_path);
+    if (shadow_path[0]) {
+        edp_shadow_secure_delete(shadow_path);
     }
-    if (ctx->shadow_dir[0]) {
-        rmdir(ctx->shadow_dir);
+    if (shadow_dir[0]) {
+        rmdir(shadow_dir);
     }
-    edp_session_wipe(&ctx->sess);
 
     pthread_mutex_lock(&ctx->mu);
+    edp_session_wipe(&ctx->sess);
     ctx->committed_bytes = committed;
+    ctx->last_dirty_bytes = 0;
+    ctx->last_error[0] = '\0';
     snprintf(ctx->state, sizeof(ctx->state), "ejected");
     ctx->eject_in_progress = false;
+    if (is_auto && ctx->auto_ejected_at_ms == 0) {
+        ctx->auto_ejected_at_ms = monotonic_ms();
+    }
+    pthread_cond_broadcast(&ctx->eject_cond);
     pthread_mutex_unlock(&ctx->mu);
-    log_msg("INFO", "Safe eject completed cleanly");
+    log_msg("INFO", "Safe eject completed cleanly (auto=%d, committed=%llu)",
+            is_auto ? 1 : 0, (unsigned long long)committed);
+    return true;
+}
+
+static bool perform_force_abort(daemon_ctx_t *ctx, char err_buf[512]) {
+    if (err_buf) err_buf[0] = '\0';
+
+    char disk_path[256], shadow_path[300], shadow_dir[256];
+    bool already_detached;
+
+    pthread_mutex_lock(&ctx->mu);
+    while (ctx->eject_in_progress) {
+        if (strcmp(ctx->state, "committing") == 0) {
+            pthread_mutex_unlock(&ctx->mu);
+            if (err_buf) {
+                snprintf(err_buf, 512,
+                         "当前正在向物理 U 盘写入加密数据，请等待落盘完成以免损坏 U 盘数据。");
+            }
+            return false;
+        }
+        pthread_cond_wait(&ctx->eject_cond, &ctx->mu);
+    }
+    if (strcmp(ctx->state, "ejected") == 0 || strcmp(ctx->state, "aborted") == 0) {
+        pthread_mutex_unlock(&ctx->mu);
+        return true;
+    }
+    ctx->eject_in_progress = true;
+    already_detached = ctx->virtual_detached;
+    snprintf(disk_path, sizeof(disk_path), "%s", ctx->disk_path);
+    snprintf(shadow_path, sizeof(shadow_path), "%s", ctx->shadow_path);
+    snprintf(shadow_dir, sizeof(shadow_dir), "%s", ctx->shadow_dir);
+    pthread_mutex_unlock(&ctx->mu);
+
+    log_msg("WARN", "Force abort requested (already_detached=%d, disk=%s)",
+            already_detached ? 1 : 0, disk_path);
+
+    if (!already_detached) {
+        char det_err[512] = {0};
+        bool was_det = false;
+        (void)detach_virtual_image(ctx, true, &was_det, det_err);
+
+        edp_http_server_t *http_to_stop = NULL;
+        pthread_mutex_lock(&ctx->mu);
+        ctx->virtual_detached = true;
+        ctx->virtual_dev[0] = '\0';
+        ctx->mount_point[0] = '\0';
+        http_to_stop = ctx->http;
+        ctx->http = NULL;
+        pthread_mutex_unlock(&ctx->mu);
+
+        if (http_to_stop) {
+            edp_http_server_stop(http_to_stop);
+        }
+    }
+
+    pthread_mutex_lock(&ctx->mu);
+    if (ctx->sess.fd >= 0) {
+        close(ctx->sess.fd);
+        ctx->sess.fd = -1;
+    }
+    pthread_mutex_unlock(&ctx->mu);
+
+    unmount_physical_siblings(disk_path);
+
+    if (shadow_path[0]) {
+        edp_shadow_secure_delete(shadow_path);
+    }
+    if (shadow_dir[0]) {
+        rmdir(shadow_dir);
+    }
+
+    pthread_mutex_lock(&ctx->mu);
+    edp_session_wipe(&ctx->sess);
+    ctx->aborted = true;
+    ctx->last_dirty_bytes = 0;
+    ctx->last_error[0] = '\0';
+    snprintf(ctx->state, sizeof(ctx->state), "aborted");
+    ctx->eject_in_progress = false;
+    pthread_cond_broadcast(&ctx->eject_cond);
+    pthread_mutex_unlock(&ctx->mu);
+
+    log_msg("INFO", "Force abort completed; temporary shadow cache removed");
     return true;
 }
 
 typedef struct {
     daemon_ctx_t *ctx;
     int client_fd;
+    char candidates[8][256];
+    int num_candidates;
 } eject_req_t;
+
+static void mark_worker_done(daemon_ctx_t *ctx) {
+    pthread_mutex_lock(&ctx->mu);
+    if (ctx->active_workers > 0) ctx->active_workers--;
+    pthread_cond_broadcast(&ctx->eject_cond);
+    pthread_mutex_unlock(&ctx->mu);
+}
 
 static void *eject_worker_main(void *arg) {
     eject_req_t *er = (eject_req_t *)arg;
-    char ej_err[256] = {0};
-    bool ok = perform_safe_eject(er->ctx, ej_err);
-    char resp[2048];
-    if (ok) {
-        format_status_json(er->ctx, resp, sizeof(resp));
-    } else {
-        /* Return authoritative daemon state (e.g. "mounted" or "commit_failed") with error */
-        pthread_mutex_lock(&er->ctx->mu);
-        if (ej_err[0] && er->ctx->last_error[0] == '\0') {
-            snprintf(er->ctx->last_error, sizeof(er->ctx->last_error), "%s", ej_err);
-        }
-        char st_copy[32];
-        snprintf(st_copy, sizeof(st_copy), "%s", er->ctx->state);
-        pthread_mutex_unlock(&er->ctx->mu);
+    daemon_ctx_t *ctx = er->ctx;
 
-        char esc[512];
-        json_escape(ej_err, esc, sizeof(esc));
+    /* Coalesce with any in-flight auto-eject or duplicate eject command */
+    pthread_mutex_lock(&ctx->mu);
+    while (ctx->eject_in_progress) {
+        pthread_cond_wait(&ctx->eject_cond, &ctx->mu);
+    }
+    bool already_finished = (strcmp(ctx->state, "ejected") == 0 || strcmp(ctx->state, "aborted") == 0);
+    pthread_mutex_unlock(&ctx->mu);
+
+    char resp[3072];
+    bool ok = true;
+    if (already_finished) {
+        format_status_json(ctx, resp, sizeof(resp));
+    } else {
+        char ej_err[512] = {0};
+        ok = perform_safe_eject(ctx, er->candidates, er->num_candidates, false, ej_err);
+        if (ok) {
+            format_status_json(ctx, resp, sizeof(resp));
+        } else {
+            pthread_mutex_lock(&ctx->mu);
+            if (ej_err[0] && ctx->last_error[0] == '\0') {
+                snprintf(ctx->last_error, sizeof(ctx->last_error), "%s", ej_err);
+            }
+            char st_copy[32];
+            snprintf(st_copy, sizeof(st_copy), "%s", ctx->state);
+            pthread_mutex_unlock(&ctx->mu);
+
+            char esc[1024];
+            json_escape(ej_err, esc, sizeof(esc));
+            snprintf(resp, sizeof(resp), "{\"ok\":false,\"state\":\"%s\",\"error\":\"%s\"}\n", st_copy, esc);
+        }
+    }
+    (void)write(er->client_fd, resp, strlen(resp));
+    close(er->client_fd);
+    if (ok) {
+        pthread_mutex_lock(&ctx->mu);
+        ctx->ejected_delivered = true;
+        if (ctx->ejected_delivered_at_ms == 0) {
+            ctx->ejected_delivered_at_ms = monotonic_ms();
+        }
+        ctx->should_exit = true;
+        pthread_mutex_unlock(&ctx->mu);
+    }
+    free(er);
+    mark_worker_done(ctx);
+    return NULL;
+}
+
+static void *abort_worker_main(void *arg) {
+    eject_req_t *er = (eject_req_t *)arg;
+    daemon_ctx_t *ctx = er->ctx;
+    char ab_err[512] = {0};
+    bool ok = perform_force_abort(ctx, ab_err);
+    char resp[3072];
+    if (ok) {
+        format_status_json(ctx, resp, sizeof(resp));
+    } else {
+        pthread_mutex_lock(&ctx->mu);
+        char st_copy[32];
+        snprintf(st_copy, sizeof(st_copy), "%s", ctx->state);
+        pthread_mutex_unlock(&ctx->mu);
+
+        char esc[1024];
+        json_escape(ab_err, esc, sizeof(esc));
         snprintf(resp, sizeof(resp), "{\"ok\":false,\"state\":\"%s\",\"error\":\"%s\"}\n", st_copy, esc);
     }
     (void)write(er->client_fd, resp, strlen(resp));
     close(er->client_fd);
     if (ok) {
-        /* Signal main loop to exit ONLY after the final response has been flushed to the client */
-        pthread_mutex_lock(&er->ctx->mu);
-        er->ctx->should_exit = true;
-        pthread_mutex_unlock(&er->ctx->mu);
+        pthread_mutex_lock(&ctx->mu);
+        ctx->ejected_delivered = true;
+        if (ctx->ejected_delivered_at_ms == 0) {
+            ctx->ejected_delivered_at_ms = monotonic_ms();
+        }
+        ctx->should_exit = true;
+        pthread_mutex_unlock(&ctx->mu);
     }
     free(er);
+    mark_worker_done(ctx);
+    return NULL;
+}
+
+static void *auto_eject_worker_main(void *arg) {
+    daemon_ctx_t *ctx = (daemon_ctx_t *)arg;
+    char ej_err[512] = {0};
+    bool ok = perform_safe_eject(ctx, NULL, 0, true, ej_err);
+    if (!ok) {
+        log_msg("WARN", "Auto-eject did not complete: %s", ej_err);
+    }
+    mark_worker_done(ctx);
     return NULL;
 }
 
@@ -1005,7 +1547,7 @@ static int cmd_probe(const char *disk, const char *vid, const char *pid_str,
 
     edp_disk_meta_t meta;
     if (!edp_probe_disk(fd, disk, vid, pid_str, serial, &meta, err, sizeof(err))) {
-        char esc[512];
+        char esc[1024];
         json_escape(err, esc, sizeof(esc));
         printf("{\"ok\":false,\"error\":\"%s\"}\n", esc);
         close(fd);
@@ -1024,7 +1566,7 @@ static int cmd_probe(const char *disk, const char *vid, const char *pid_str,
         bool ok = edp_unlock_exchange(fd, &meta, pwd, &sess, err, sizeof(err));
         edp_secure_zero(pwd, sizeof(pwd));
         if (!ok) {
-            char esc[512];
+            char esc[1024];
             json_escape(err, esc, sizeof(esc));
             printf("{\"ok\":false,\"error\":\"%s\"}\n", esc);
             close(fd);
@@ -1061,8 +1603,8 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
                      const char *sock_path, const char *ready_file,
                      const char *cancel_file, pid_t parent_pid,
                      uid_t uid, gid_t gid, bool force_ro) {
-    char err[256] = {0};
-    char ready_json[2048];
+    char err[512] = {0};
+    char ready_json[3072];
 
     signal(SIGINT, on_term_sig);
     signal(SIGTERM, on_term_sig);
@@ -1122,7 +1664,7 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
                 meta.diag_candidates_tried,
                 serial ? strlen(serial) : (size_t)0,
                 (serial && strchr(serial, '&') != NULL) ? 1 : 0);
-        char esc[512];
+        char esc[1024];
         json_escape(err, esc, sizeof(esc));
         snprintf(ready_json, sizeof(ready_json), "{\"ok\":false,\"error\":\"%s\"}\n", esc);
         write_file_owned(ready_file, ready_json, uid, gid);
@@ -1132,6 +1674,7 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
     daemon_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     pthread_mutex_init(&ctx.mu, NULL);
+    pthread_cond_init(&ctx.eject_cond, NULL);
     snprintf(ctx.disk_path, sizeof(ctx.disk_path), "%s", disk);
     ctx.caller_uid = uid;
     ctx.caller_gid = gid;
@@ -1140,10 +1683,12 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
         edp_secure_zero(pwd, sizeof(pwd));
         close(fd);
         log_msg("ERROR", "edp_unlock_exchange failed: %s", err);
-        char esc[512];
+        char esc[1024];
         json_escape(err, esc, sizeof(esc));
         snprintf(ready_json, sizeof(ready_json), "{\"ok\":false,\"error\":\"%s\"}\n", esc);
         write_file_owned(ready_file, ready_json, uid, gid);
+        pthread_cond_destroy(&ctx.eject_cond);
+        pthread_mutex_destroy(&ctx.mu);
         return 1;
     }
     edp_secure_zero(pwd, sizeof(pwd));
@@ -1171,10 +1716,12 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
             snprintf(err, sizeof(err), "创建临时缓存目录失败: %s", strerror(errno));
             edp_session_wipe(&ctx.sess);
             close(fd);
-            char esc[512];
+            char esc[1024];
             json_escape(err, esc, sizeof(esc));
             snprintf(ready_json, sizeof(ready_json), "{\"ok\":false,\"error\":\"%s\"}\n", esc);
             write_file_owned(ready_file, ready_json, uid, gid);
+            pthread_cond_destroy(&ctx.eject_cond);
+            pthread_mutex_destroy(&ctx.mu);
             return 1;
         }
         if (geteuid() == 0 && uid != 0) {
@@ -1189,19 +1736,25 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
         edp_session_wipe(&ctx.sess);
         close(fd);
         if (ctx.shadow_dir[0]) rmdir(ctx.shadow_dir);
-        char esc[512];
+        char esc[1024];
         json_escape(err, esc, sizeof(esc));
         snprintf(ready_json, sizeof(ready_json), "{\"ok\":false,\"error\":\"%s\"}\n", esc);
         write_file_owned(ready_file, ready_json, uid, gid);
+        pthread_cond_destroy(&ctx.eject_cond);
+        pthread_mutex_destroy(&ctx.mu);
         return 1;
     }
 
     char url[256];
     edp_http_server_get_url(ctx.http, url, sizeof(url));
+    snprintf(ctx.image_url, sizeof(ctx.image_url), "%s", url);
+    extract_url_token(url, ctx.image_token, sizeof(ctx.image_token));
 
+    bool attached_as_root = false;
     if (!hdiutil_attach(url, ctx.effective_readonly,
                         ctx.effective_readonly ? NULL : ctx.shadow_path,
                         uid, gid, cancel_file, parent_pid,
+                        &attached_as_root,
                         ctx.virtual_dev, ctx.mount_point, err)) {
         edp_http_server_stop(ctx.http);
         edp_session_wipe(&ctx.sess);
@@ -1209,26 +1762,45 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
         if (ctx.shadow_path[0]) edp_shadow_secure_delete(ctx.shadow_path);
         if (ctx.shadow_dir[0]) rmdir(ctx.shadow_dir);
         if (!is_cancel_triggered(true, cancel_file, parent_pid)) {
-            char esc[512];
+            char esc[1024];
             json_escape(err, esc, sizeof(esc));
             snprintf(ready_json, sizeof(ready_json), "{\"ok\":false,\"error\":\"%s\"}\n", esc);
             write_file_owned(ready_file, ready_json, uid, gid);
         }
         if (cancel_file && cancel_file[0]) unlink(cancel_file);
+        pthread_cond_destroy(&ctx.eject_cond);
+        pthread_mutex_destroy(&ctx.mu);
         return 1;
+    }
+    ctx.attached_as_root = attached_as_root;
+
+    /* Self-verify that `hdiutil info` reports this session's unique image token */
+    {
+        char verify_dev[64] = {0};
+        char verify_mnt[256] = {0};
+        int vst = query_hdiutil_image_state(ctx.image_token, ctx.attached_as_root, uid, gid,
+                                            verify_dev, sizeof(verify_dev),
+                                            verify_mnt, sizeof(verify_mnt));
+        ctx.hdiutil_info_verified = (vst == HDI_IMAGE_ATTACHED);
+        log_msg("INFO", "hdiutil info self-verify: verified=%d state=%d dev=%s mnt=%s as_root=%d",
+                ctx.hdiutil_info_verified ? 1 : 0, vst, verify_dev, verify_mnt,
+                ctx.attached_as_root ? 1 : 0);
     }
 
     /* If caller canceled right as hdiutil returned, detach cleanly rather than leaving an orphan mount */
     if (is_cancel_triggered(true, cancel_file, parent_pid)) {
         log_msg("WARN", "Mount completed after caller canceled; detaching orphan volume %s", ctx.virtual_dev);
-        char det_err[256] = {0};
-        hdiutil_detach_with_retry(ctx.virtual_dev, ctx.mount_point, uid, gid, det_err);
+        char det_err[512] = {0};
+        bool was_det = false;
+        (void)detach_virtual_image(&ctx, false, &was_det, det_err);
         edp_http_server_stop(ctx.http);
         edp_session_wipe(&ctx.sess);
         close(fd);
         if (ctx.shadow_path[0]) edp_shadow_secure_delete(ctx.shadow_path);
         if (ctx.shadow_dir[0]) rmdir(ctx.shadow_dir);
         if (cancel_file && cancel_file[0]) unlink(cancel_file);
+        pthread_cond_destroy(&ctx.eject_cond);
+        pthread_mutex_destroy(&ctx.mu);
         return 1;
     }
 
@@ -1258,10 +1830,13 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
     unlink(sock_path);
     int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sfd < 0) {
-        hdiutil_detach_with_retry(ctx.virtual_dev, ctx.mount_point, uid, gid, err);
+        bool was_det = false;
+        (void)detach_virtual_image(&ctx, false, &was_det, err);
         edp_http_server_stop(ctx.http);
         edp_session_wipe(&ctx.sess);
         close(fd);
+        pthread_cond_destroy(&ctx.eject_cond);
+        pthread_mutex_destroy(&ctx.mu);
         return 1;
     }
     struct sockaddr_un sun;
@@ -1270,10 +1845,13 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
     snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", sock_path);
     if (bind(sfd, (struct sockaddr *)&sun, sizeof(sun)) != 0 || listen(sfd, 8) != 0) {
         close(sfd);
-        hdiutil_detach_with_retry(ctx.virtual_dev, ctx.mount_point, uid, gid, err);
+        bool was_det = false;
+        (void)detach_virtual_image(&ctx, false, &was_det, err);
         edp_http_server_stop(ctx.http);
         edp_session_wipe(&ctx.sess);
         close(fd);
+        pthread_cond_destroy(&ctx.eject_cond);
+        pthread_mutex_destroy(&ctx.mu);
         return 1;
     }
     chmod(sock_path, 0600);
@@ -1289,12 +1867,114 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
     signal(SIGTERM, on_term_sig);
     signal(SIGPIPE, SIG_IGN);
 
-    /* Control socket event loop using poll() so exit/signals are responsive */
+    uint64_t last_check_ms = monotonic_ms();
+    int detach_strikes = 0;
+
+    /* Control socket event loop using poll() so exit/signals/monitoring are responsive */
     while (!g_term_requested) {
         pthread_mutex_lock(&ctx.mu);
         bool done = ctx.should_exit;
         pthread_mutex_unlock(&ctx.mu);
         if (done) break;
+
+        uint64_t now_ms = monotonic_ms();
+        if (now_ms - last_check_ms >= 1000ULL) {
+            last_check_ms = now_ms;
+
+            /* 1. Parent PID watchdog to prevent orphaned root helpers */
+            if (parent_pid > 1 && kill(parent_pid, 0) != 0 && errno == ESRCH) {
+                log_msg("WARN", "Parent PID %ld exited; shutting down helper", (long)parent_pid);
+                break;
+            }
+
+            char state_copy[32], disk_copy[256], vdev_copy[64], mnt_copy[256], tok_copy[80];
+            bool ej_busy, vdet, as_root, info_ver, delivered;
+            uint64_t auto_at, deliv_at;
+            pthread_mutex_lock(&ctx.mu);
+            snprintf(state_copy, sizeof(state_copy), "%s", ctx.state);
+            snprintf(disk_copy, sizeof(disk_copy), "%s", ctx.disk_path);
+            snprintf(vdev_copy, sizeof(vdev_copy), "%s", ctx.virtual_dev);
+            snprintf(mnt_copy, sizeof(mnt_copy), "%s", ctx.mount_point);
+            snprintf(tok_copy, sizeof(tok_copy), "%s", ctx.image_token);
+            ej_busy = ctx.eject_in_progress;
+            vdet = ctx.virtual_detached;
+            as_root = ctx.attached_as_root;
+            info_ver = ctx.hdiutil_info_verified;
+            auto_at = ctx.auto_ejected_at_ms;
+            delivered = ctx.ejected_delivered;
+            deliv_at = ctx.ejected_delivered_at_ms;
+            pthread_mutex_unlock(&ctx.mu);
+
+            /* 2. Physical disk presence tracking */
+            if (strncmp(disk_copy, "/dev/", 5) == 0 && !ej_busy) {
+                bool missing = (access(disk_copy, F_OK) != 0);
+                pthread_mutex_lock(&ctx.mu);
+                ctx.physical_missing = missing;
+                pthread_mutex_unlock(&ctx.mu);
+            }
+
+            /* 3. Graceful exit after auto-eject once app observed status (or 10s timeout) */
+            if (auto_at > 0) {
+                if ((delivered && now_ms - deliv_at >= 300ULL) || (now_ms - auto_at >= 10000ULL)) {
+                    log_msg("INFO", "Exiting after auto-eject delivery (delivered=%d)", delivered ? 1 : 0);
+                    break;
+                }
+            }
+
+            /* 4. External Finder detach detection while mounted */
+            if (strcmp(state_copy, "mounted") == 0 && !ej_busy && !vdet) {
+                struct statfs sfs;
+                bool mnt_ok = (mnt_copy[0] != '\0' &&
+                               statfs(mnt_copy, &sfs) == 0 &&
+                               strcmp(sfs.f_mntonname, mnt_copy) == 0);
+                bool dev_ok = (vdev_copy[0] != '\0' && access(vdev_copy, F_OK) == 0);
+
+                if (mnt_ok && dev_ok) {
+                    detach_strikes = 0;
+                } else {
+                    bool detached_now = false;
+                    if (info_ver && tok_copy[0]) {
+                        int st = query_hdiutil_image_state(tok_copy, as_root, uid, gid,
+                                                           NULL, 0, NULL, 0);
+                        detached_now = (st == HDI_IMAGE_DETACHED);
+                    } else {
+                        detached_now = (!mnt_ok && !dev_ok);
+                    }
+
+                    if (detached_now) {
+                        detach_strikes++;
+                        log_msg("INFO", "Detected possible external detach (strike=%d/2)", detach_strikes);
+                        if (detach_strikes >= 2) {
+                            detach_strikes = 0;
+                            bool spawn_auto = false;
+                            pthread_mutex_lock(&ctx.mu);
+                            if (strcmp(ctx.state, "mounted") == 0 &&
+                                !ctx.eject_in_progress && !ctx.virtual_detached) {
+                                ctx.externally_ejected = true;
+                                ctx.active_workers++;
+                                spawn_auto = true;
+                            }
+                            pthread_mutex_unlock(&ctx.mu);
+                            if (spawn_auto) {
+                                log_msg("INFO", "External Finder eject confirmed; starting auto safe-eject");
+                                pthread_t ath;
+                                pthread_attr_t aattr;
+                                pthread_attr_init(&aattr);
+                                pthread_attr_setdetachstate(&aattr, PTHREAD_CREATE_DETACHED);
+                                if (pthread_create(&ath, &aattr, auto_eject_worker_main, &ctx) != 0) {
+                                    mark_worker_done(&ctx);
+                                }
+                                pthread_attr_destroy(&aattr);
+                            }
+                        }
+                    } else {
+                        detach_strikes = 0;
+                    }
+                }
+            } else {
+                detach_strikes = 0;
+            }
+        }
 
         struct pollfd pfd;
         pfd.fd = sfd;
@@ -1309,20 +1989,39 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
             break;
         }
 
-        char cmd[128] = {0};
+        char cmd[512] = {0};
         ssize_t n = read(cfd, cmd, sizeof(cmd) - 1);
         if (n > 0) {
             cmd[n] = '\0';
-            if (strstr(cmd, "eject") != NULL) {
-                eject_req_t *er = (eject_req_t *)malloc(sizeof(*er));
+            /* Trim trailing CR/LF/whitespace */
+            while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' ||
+                             cmd[n - 1] == ' ' || cmd[n - 1] == '\t')) {
+                cmd[--n] = '\0';
+            }
+
+            if (strncmp(cmd, "eject", 5) == 0 && (cmd[5] == '\0' || cmd[5] == ' ' || cmd[5] == '\t')) {
+                eject_req_t *er = (eject_req_t *)calloc(1, sizeof(*er));
                 if (er) {
                     er->ctx = &ctx;
                     er->client_fd = cfd;
+                    char *saveptr = NULL;
+                    char *tok = strtok_r(cmd + 5, " \t", &saveptr);
+                    while (tok && er->num_candidates < 8) {
+                        char norm[256];
+                        if (edp_normalize_candidate_disk(tok, norm, sizeof(norm))) {
+                            snprintf(er->candidates[er->num_candidates++], 256, "%s", norm);
+                        }
+                        tok = strtok_r(NULL, " \t", &saveptr);
+                    }
+                    pthread_mutex_lock(&ctx.mu);
+                    ctx.active_workers++;
+                    pthread_mutex_unlock(&ctx.mu);
                     pthread_t eth;
                     pthread_attr_t eattr;
                     pthread_attr_init(&eattr);
                     pthread_attr_setdetachstate(&eattr, PTHREAD_CREATE_DETACHED);
                     if (pthread_create(&eth, &eattr, eject_worker_main, er) != 0) {
+                        mark_worker_done(&ctx);
                         free(er);
                         close(cfd);
                     }
@@ -1331,27 +2030,66 @@ static int cmd_serve(const char *disk, const char *vid, const char *pid_str,
                     close(cfd);
                 }
                 continue;
+            } else if (strncmp(cmd, "abort", 5) == 0 && (cmd[5] == '\0' || cmd[5] == ' ' || cmd[5] == '\t')) {
+                eject_req_t *er = (eject_req_t *)calloc(1, sizeof(*er));
+                if (er) {
+                    er->ctx = &ctx;
+                    er->client_fd = cfd;
+                    pthread_mutex_lock(&ctx.mu);
+                    ctx.active_workers++;
+                    pthread_mutex_unlock(&ctx.mu);
+                    pthread_t ath;
+                    pthread_attr_t aattr;
+                    pthread_attr_init(&aattr);
+                    pthread_attr_setdetachstate(&aattr, PTHREAD_CREATE_DETACHED);
+                    if (pthread_create(&ath, &aattr, abort_worker_main, er) != 0) {
+                        mark_worker_done(&ctx);
+                        free(er);
+                        close(cfd);
+                    }
+                    pthread_attr_destroy(&aattr);
+                } else {
+                    close(cfd);
+                }
+                continue;
             } else {
-                char resp[2048];
+                char resp[3072];
                 format_status_json(&ctx, resp, sizeof(resp));
                 (void)write(cfd, resp, strlen(resp));
+                pthread_mutex_lock(&ctx.mu);
+                if (strcmp(ctx.state, "ejected") == 0 || strcmp(ctx.state, "aborted") == 0) {
+                    ctx.ejected_delivered = true;
+                    if (ctx.ejected_delivered_at_ms == 0) {
+                        ctx.ejected_delivered_at_ms = monotonic_ms();
+                    }
+                }
+                pthread_mutex_unlock(&ctx.mu);
             }
         }
         close(cfd);
     }
 
-    /* If terminated by signal while still mounted or awaiting commit retry, attempt clean safe eject */
+    /* Post-loop cleanup: wait for any in-flight eject/abort workers before deciding final action */
     pthread_mutex_lock(&ctx.mu);
-    bool needs_eject = (strcmp(ctx.state, "mounted") == 0 || strcmp(ctx.state, "commit_failed") == 0);
+    while (ctx.eject_in_progress || ctx.active_workers > 0) {
+        pthread_cond_wait(&ctx.eject_cond, &ctx.mu);
+    }
+    bool needs_cleanup = (strcmp(ctx.state, "mounted") == 0 || strcmp(ctx.state, "commit_failed") == 0);
     pthread_mutex_unlock(&ctx.mu);
-    if (needs_eject) {
-        char sig_err[256] = {0};
-        perform_safe_eject(&ctx, sig_err);
+
+    if (needs_cleanup) {
+        char sig_err[512] = {0};
+        if (!perform_safe_eject(&ctx, NULL, 0, true, sig_err)) {
+            log_msg("WARN", "Shutdown safe eject failed (%s); forcing abort cleanup", sig_err);
+            char ab_err[512] = {0};
+            (void)perform_force_abort(&ctx, ab_err);
+        }
     }
 
     close(sfd);
     unlink(sock_path);
     if (cancel_file && cancel_file[0]) unlink(cancel_file);
+    pthread_cond_destroy(&ctx.eject_cond);
     pthread_mutex_destroy(&ctx.mu);
     return 0;
 }

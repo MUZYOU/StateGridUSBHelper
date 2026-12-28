@@ -80,6 +80,9 @@ struct HelperStatus: Decodable {
     let formatVersion: String
     let readOnly: Bool
     let roReason: String
+    let externallyEjected: Bool
+    let physicalMissing: Bool
+    let dirtyBytes: UInt64
     let totalBytes: UInt64
     let freeBytes: UInt64
     let writtenBytes: UInt64
@@ -98,6 +101,9 @@ struct HelperStatus: Decodable {
         case formatVersion = "format_version"
         case readOnly = "read_only"
         case roReason = "ro_reason"
+        case externallyEjected = "externally_ejected"
+        case physicalMissing = "physical_missing"
+        case dirtyBytes = "dirty_bytes"
         case totalBytes = "total_bytes"
         case freeBytes = "free_bytes"
         case writtenBytes = "written_bytes"
@@ -105,6 +111,31 @@ struct HelperStatus: Decodable {
         case commitDoneBytes = "commit_done_bytes"
         case commitTotalBytes = "commit_total_bytes"
         case committedBytes = "committed_bytes"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decode(Bool.self, forKey: .ok)
+        state = try c.decode(String.self, forKey: .state)
+        disk = try c.decode(String.self, forKey: .disk)
+        virtualDev = try c.decode(String.self, forKey: .virtualDev)
+        mountPoint = try c.decode(String.self, forKey: .mountPoint)
+        fsType = try c.decode(String.self, forKey: .fsType)
+        encryptMode = try c.decode(String.self, forKey: .encryptMode)
+        formatVersion = try c.decode(String.self, forKey: .formatVersion)
+        readOnly = try c.decode(Bool.self, forKey: .readOnly)
+        roReason = try c.decode(String.self, forKey: .roReason)
+        externallyEjected = try c.decodeIfPresent(Bool.self, forKey: .externallyEjected) ?? false
+        physicalMissing = try c.decodeIfPresent(Bool.self, forKey: .physicalMissing) ?? false
+        dirtyBytes = try c.decodeIfPresent(UInt64.self, forKey: .dirtyBytes) ?? 0
+        totalBytes = try c.decode(UInt64.self, forKey: .totalBytes)
+        freeBytes = try c.decode(UInt64.self, forKey: .freeBytes)
+        writtenBytes = try c.decode(UInt64.self, forKey: .writtenBytes)
+        readBytes = try c.decode(UInt64.self, forKey: .readBytes)
+        commitDoneBytes = try c.decode(UInt64.self, forKey: .commitDoneBytes)
+        commitTotalBytes = try c.decode(UInt64.self, forKey: .commitTotalBytes)
+        committedBytes = try c.decode(UInt64.self, forKey: .committedBytes)
+        error = try c.decode(String.self, forKey: .error)
     }
 }
 

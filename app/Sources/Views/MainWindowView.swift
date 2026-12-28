@@ -24,6 +24,27 @@ struct MainWindowView: View {
         return false
     }
 
+    private var isMountedReadOnly: Bool {
+        if case .mounted(let ro) = bridge.phase { return ro }
+        return bridge.status?.readOnly ?? false
+    }
+
+    private var repluggedMatchingDevice: USBDeviceInfo? {
+        guard let hwKey = bridge.activeHardwareKey else { return nil }
+        return monitor.devices.first(where: { $0.hardwareKey == hwKey })
+    }
+
+    private var pendingDirtyBytes: UInt64 {
+        let st = bridge.status
+        return max(st?.dirtyBytes ?? 0, st?.commitTotalBytes ?? 0, st?.writtenBytes ?? 0)
+    }
+
+    private var needsRecoveryAction: Bool {
+        isMounted && (bridge.pendingCommitRetry ||
+                      (bridge.lastError != nil && !bridge.lastError!.isEmpty) ||
+                      bridge.status?.physicalMissing == true)
+    }
+
     private var isBusy: Bool {
         switch bridge.phase {
         case .unlocking, .ejecting: return true
@@ -274,14 +295,20 @@ struct MainWindowView: View {
                 metricsRow(
                     total: ByteFormatter.binary(st?.totalBytes ?? 0),
                     free: ByteFormatter.binary(st?.freeBytes ?? 0),
-                    written: readOnly ? "只读模式" : ByteFormatter.binary(st?.writtenBytes ?? 0),
-                    writtenColor: (!readOnly && (st?.writtenBytes ?? 0) > 0)
+                    written: readOnly
+                        ? "只读模式"
+                        : ByteFormatter.binary(bridge.pendingCommitRetry ? pendingDirtyBytes : (st?.writtenBytes ?? 0)),
+                    writtenColor: (!readOnly && (bridge.pendingCommitRetry ? pendingDirtyBytes : (st?.writtenBytes ?? 0)) > 0)
                         ? Color(red: 0.10, green: 0.48, blue: 0.88)
                         : .primary
                 )
 
                 HStack {
-                    Text("挂载位置：\(st?.mountPoint ?? "/Volumes/交换区")")
+                    let mntLabel: String = {
+                        if let m = st?.mountPoint, !m.isEmpty { return m }
+                        return bridge.pendingCommitRetry ? "虚拟卷已卸载（待同步落盘）" : "/Volumes/交换区"
+                    }()
+                    Text("挂载位置：\(mntLabel)")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -345,6 +372,34 @@ struct MainWindowView: View {
                     .background(Color.accentColor.opacity(0.07), in: RoundedRectangle(cornerRadius: 7))
                 }
 
+                if bridge.pendingCommitRetry, let dev = repluggedMatchingDevice {
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(Color(red: 0.11, green: 0.62, blue: 0.36))
+                            .font(.system(size: 12))
+                            .padding(.top, 1)
+                        Text("已重新检测到原 U 盘（/dev/\(dev.bsdName)），现在可以点击「重试同步落盘」将修改安全写回 U 盘。")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color(red: 0.09, green: 0.50, blue: 0.28))
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(red: 0.11, green: 0.62, blue: 0.36).opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
+                } else if !bridge.pendingCommitRetry, st?.physicalMissing == true {
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(Color(red: 0.86, green: 0.42, blue: 0.06))
+                            .font(.system(size: 12))
+                            .padding(.top, 1)
+                        Text("检测到物理 U 盘（启动区）已被提前推出或断开。若有未保存文件请先另存到本机；点击「安全退出」后如需同步改动可重新插拔 U 盘落盘。")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(Color(red: 0.72, green: 0.36, blue: 0.04))
+                    }
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 7))
+                }
+
                 if let err = bridge.lastError, !err.isEmpty {
                     errorBanner(err)
                 }
@@ -375,9 +430,12 @@ struct MainWindowView: View {
 
             case .safeToRemove:
                 let st = bridge.status
+                let autoEjected = (st?.externallyEjected == true)
                 statusHeader(
-                    title: "可以安全拔出 U 盘",
-                    subtitle: "所有数据已完整同步落盘并安全卸载。现在可以拔下 U 盘；如还要继续使用，无需拔插直接点击「解锁并打开」。",
+                    title: autoEjected ? "已自动完成同步与安全退出" : "可以安全拔出 U 盘",
+                    subtitle: autoEjected
+                        ? "检测到交换区已在访达被手动推出，软件已自动完成数据同步落盘与安全清理。现在可以安全拔出 U 盘或直接关闭软件。"
+                        : "所有数据已完整同步落盘并安全卸载。现在可以拔下 U 盘；如还要继续使用，无需拔插直接点击「解锁并打开」。",
                     rightTag: "已安全卸载",
                     accent: Color(red: 0.11, green: 0.62, blue: 0.36)
                 )
@@ -516,8 +574,23 @@ struct MainWindowView: View {
 
             Spacer()
 
+            if needsRecoveryAction {
+                let ro = isMountedReadOnly
+                let dirty = pendingDirtyBytes
+                let labelTitle = (!ro && dirty > 0) ? "放弃缓存并结束" : "强制结束会话"
+                Button {
+                    confirmForceAbort(readOnly: ro, dirtyBytes: dirty)
+                } label: {
+                    Text(labelTitle)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color(red: 0.84, green: 0.22, blue: 0.22))
+            }
+
             Button {
-                bridge.safeEject()
+                bridge.safeEject(candidateDevices: monitor.devices)
             } label: {
                 Label(bridge.pendingCommitRetry ? "重试同步落盘" : "安全退出", systemImage: "eject.fill")
                     .font(.system(size: 13, weight: .semibold))
@@ -632,6 +705,24 @@ struct MainWindowView: View {
         case .notSaved, .failed:
             hasSavedForSelected = false
             needsKeychainUnlock = false
+        }
+    }
+
+    private func confirmForceAbort(readOnly: Bool, dirtyBytes: UInt64) {
+        if readOnly || dirtyBytes == 0 {
+            bridge.forceAbort(fallbackDevice: selectedDevice)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "确认放弃本地缓存并结束会话？"
+        alert.informativeText = "本地加密缓存中仍有约 \(ByteFormatter.binary(dirtyBytes)) 待同步数据（如果您未修改过文件，可能仅为 macOS 写入的系统元数据）。继续将安全擦除本地临时缓存，且未写入 U 盘的修改将无法恢复。"
+        let discardBtn = alert.addButton(withTitle: "放弃缓存并结束")
+        discardBtn.hasDestructiveAction = true
+        alert.addButton(withTitle: "取消")
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            bridge.forceAbort(fallbackDevice: selectedDevice)
         }
     }
 

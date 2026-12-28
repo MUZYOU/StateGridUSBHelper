@@ -256,24 +256,7 @@ bool edp_shadow_commit_to_disk(const char *shadow_path,
     }
 
     /* Safety check: verify target disk still has matching geometry and EDP metadata! */
-    uint64_t disk_bytes = 0;
-    uint32_t disk_sec_sz = 0;
-    if (!edp_get_device_geometry(disk_rw_fd, &disk_bytes, &disk_sec_sz) ||
-        disk_bytes != sess->meta.disk_size_bytes ||
-        disk_sec_sz != sess->meta.sector_size) {
-        set_err(err_buf, err_cap, "安全中止：目标 U 盘容量/扇区信息与解锁时不一致，拒绝写入");
-        return false;
-    }
-
-    edp_disk_meta_t recheck;
-    char probe_err[128] = {0};
-    if (!edp_probe_disk(disk_rw_fd, sess->meta.device_path, NULL, NULL,
-                        sess->meta.unique_id, &recheck, probe_err, sizeof(probe_err)) ||
-        recheck.share_index < 0 ||
-        recheck.partitions[recheck.share_index].start_sector != sess->share.start_sector ||
-        recheck.partitions[recheck.share_index].partition_size != sess->share.partition_size ||
-        recheck.partitions[recheck.share_index].file_key_crc != sess->share.file_key_crc) {
-        set_err(err_buf, err_cap, "安全中止：目标设备身份校验不匹配（可能被拔插更换），拒绝写入");
+    if (!edp_verify_disk_identity(disk_rw_fd, sess, err_buf, err_cap)) {
         return false;
     }
 

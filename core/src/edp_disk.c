@@ -805,6 +805,41 @@ const char *edp_encrypt_mode_name(uint8_t mode) {
     }
 }
 
+bool edp_verify_disk_identity(int fd,
+                              const edp_session_t *sess,
+                              char *err_buf,
+                              size_t err_cap) {
+    if (fd < 0 || !sess) {
+        set_err(err_buf, err_cap, "无效的身份校验参数");
+        return false;
+    }
+
+    uint64_t disk_bytes = 0;
+    uint32_t disk_sec_sz = 0;
+    if (!edp_get_device_geometry(fd, &disk_bytes, &disk_sec_sz) ||
+        disk_bytes != sess->meta.disk_size_bytes ||
+        disk_sec_sz != sess->meta.sector_size) {
+        set_err(err_buf, err_cap, "安全中止：目标 U 盘容量/扇区信息与解锁时不一致，拒绝写入");
+        return false;
+    }
+
+    edp_disk_meta_t recheck;
+    char probe_err[128] = {0};
+    if (!edp_probe_disk(fd, sess->meta.device_path, NULL, NULL,
+                        sess->meta.unique_id, &recheck, probe_err, sizeof(probe_err)) ||
+        recheck.share_index < 0 ||
+        recheck.partitions[recheck.share_index].start_sector != sess->share.start_sector ||
+        recheck.partitions[recheck.share_index].partition_size != sess->share.partition_size ||
+        recheck.partitions[recheck.share_index].file_key_crc != sess->share.file_key_crc ||
+        recheck.partitions[recheck.share_index].pwd_crc != sess->share.pwd_crc ||
+        recheck.partitions[recheck.share_index].encrypt_mode != sess->share.encrypt_mode) {
+        set_err(err_buf, err_cap, "安全中止：目标设备身份校验不匹配（可能被拔插更换），拒绝写入");
+        return false;
+    }
+
+    return true;
+}
+
 void edp_session_wipe(edp_session_t *sess) {
     if (!sess) return;
     edp_secure_zero(sess->file_key, sizeof(sess->file_key));

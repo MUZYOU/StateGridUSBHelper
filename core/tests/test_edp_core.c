@@ -1,5 +1,6 @@
 #include "edp_crypto.h"
 #include "edp_disk.h"
+#include "edp_hdiutil_util.h"
 #include "edp_shadow.h"
 
 #include <assert.h>
@@ -325,6 +326,209 @@ static void test_probe_variants_backup_and_pwd_fallback(void) {
     printf("[PASS] Multi-LUN &1, raw 0000aaaa fallback, Sector 11 mixed-case & backup fallback\n");
 }
 
+static void write_synth_v0206_file(int fd,
+                                   uint64_t total_bytes,
+                                   const char *uid,
+                                   const char *user_pwd,
+                                   uint8_t key_seed) {
+    assert(ftruncate(fd, (off_t)total_bytes) == 0);
+
+    uint8_t sec4[512];
+    build_synthetic_sec4(sec4, 123456789u, 12);
+    assert(pwrite(fd, sec4, 512, 4 * 512) == 512);
+
+    uint8_t raw_md5[16];
+    edp_md5((const uint8_t *)user_pwd, strlen(user_pwd), raw_md5);
+    uint8_t file_key[16];
+    for (int i = 0; i < 16; i++) file_key[i] = (uint8_t)(key_seed + i * 7u);
+    uint8_t enc_file_key[16];
+    assert(edp_sm4_ecb_encrypt(file_key, 16, raw_md5, enc_file_key));
+
+    uint8_t sec12_plain[512];
+    memset(sec12_plain, 0, sizeof(sec12_plain));
+    memcpy(sec12_plain + 0x00, "EDPF", 4);
+    put_le32(sec12_plain + 0x0C, EDP_PART_TYPE_SHARE);
+    put_le32(sec12_plain + 0x14, 1);
+    put_le64(sec12_plain + 0x18, 64);
+    put_le32(sec12_plain + 0x20, 512);
+    put_le64(sec12_plain + 0x28, 1024ULL * 512ULL);
+    put_le32(sec12_plain + 0x30, edp_crc32(0, (const uint8_t *)user_pwd, strlen(user_pwd)));
+    put_le32(sec12_plain + 0x34, edp_crc32(0, file_key, 16));
+    memcpy(sec12_plain + 0x38, enc_file_key, 16);
+    sec12_plain[0x58] = EDP_ENC_MODE_SM4_V1;
+    put_le16(sec12_plain + 0x120, (uint16_t)(0x0206u ^ 0x88u));
+
+    uint8_t uid_crc_le[4];
+    put_le32(uid_crc_le, edp_crc32(0, (const uint8_t *)uid, strlen(uid)));
+    uint8_t sec12_enc[512];
+    assert(edp_tweaked_aes_encrypt(0, sec12_plain, 512, uid_crc_le, 4, sec12_enc));
+    assert(pwrite(fd, sec12_enc, 512, 12 * 512) == 512);
+
+    uint8_t vbr_plain[512], vbr_enc[512];
+    memset(vbr_plain, 0, sizeof(vbr_plain));
+    memcpy(vbr_plain + 3, "EXFAT   ", 8);
+    vbr_plain[510] = 0x55; vbr_plain[511] = 0xAA;
+    assert(edp_sm4_ecb_encrypt(vbr_plain, 512, file_key, vbr_enc));
+    assert(pwrite(fd, vbr_enc, 512, 64 * 512) == 512);
+}
+
+static void test_verify_disk_identity(void) {
+    char t_orig[] = "/tmp/edp-id-orig-XXXXXX";
+    char t_size[] = "/tmp/edp-id-size-XXXXXX";
+    char t_key[]  = "/tmp/edp-id-key-XXXXXX";
+    char t_uid[]  = "/tmp/edp-id-uid-XXXXXX";
+
+    int fd_orig = mkstemp(t_orig);
+    int fd_size = mkstemp(t_size);
+    int fd_key  = mkstemp(t_key);
+    int fd_uid  = mkstemp(t_uid);
+    assert(fd_orig >= 0 && fd_size >= 0 && fd_key >= 0 && fd_uid >= 0);
+
+    const uint64_t disk_bytes = 4096ULL * 512ULL;
+    write_synth_v0206_file(fd_orig, disk_bytes, "IDTEST_SERIAL&0", "Pass1234", 0x21u);
+    write_synth_v0206_file(fd_size, disk_bytes + 512ULL, "IDTEST_SERIAL&0", "Pass1234", 0x21u);
+    write_synth_v0206_file(fd_key,  disk_bytes, "IDTEST_SERIAL&0", "Pass1234", 0x77u);
+    write_synth_v0206_file(fd_uid,  disk_bytes, "OTHER_SERIAL&0",  "Pass1234", 0x21u);
+
+    edp_disk_meta_t meta;
+    edp_session_t sess;
+    char err[256] = {0};
+    assert(edp_probe_disk(fd_orig, t_orig, "325d", "6410", "IDTEST_SERIAL", &meta, err, sizeof(err)));
+    assert(edp_unlock_exchange(fd_orig, &meta, "Pass1234", &sess, err, sizeof(err)));
+
+    /* Matching disk succeeds */
+    assert(edp_verify_disk_identity(fd_orig, &sess, err, sizeof(err)));
+    /* Different size fails */
+    assert(!edp_verify_disk_identity(fd_size, &sess, err, sizeof(err)));
+    /* Same size, different file_key_crc fails */
+    assert(!edp_verify_disk_identity(fd_key, &sess, err, sizeof(err)));
+    /* Same size, different unique_id fails */
+    assert(!edp_verify_disk_identity(fd_uid, &sess, err, sizeof(err)));
+
+    edp_session_wipe(&sess);
+    close(fd_orig); close(fd_size); close(fd_key); close(fd_uid);
+    unlink(t_orig); unlink(t_size); unlink(t_key); unlink(t_uid);
+    printf("[PASS] Disk identity verification (match, size mismatch, key CRC, unique_id)\n");
+}
+
+static void test_hdiutil_info_parser_and_candidates(void) {
+    const char *sample =
+        "framework       : 683.100.3\n"
+        "driver          : 683.100.3\n"
+        "================================================\n"
+        "image-path      : http://127.0.0.1:50123/aaaa1111bbbb2222/exchange.img\n"
+        "image-alias     : http://127.0.0.1:50123/aaaa1111bbbb2222/exchange.img\n"
+        "shadow-path     : /tmp/edp-session-100/exchange.shadow\n"
+        "icon-path       : /System/Library/CoreServices/CoreTypes.bundle\n"
+        "/dev/disk5\t\t\t\n"
+        "/dev/disk5s1\tWindows_NTFS\t/Volumes/交换区 1   \n"
+        "================================================\n"
+        "image-path      : http://127.0.0.1:50456/cccc3333dddd4444/exchange.img\n"
+        "/dev/disk6\t\t\t\n"
+        "/dev/disk6s1\tMicrosoft Basic Data\t\n";
+
+    char dev[64], mnt[256];
+    assert(edp_parse_hdiutil_info(sample, "aaaa1111bbbb2222", dev, sizeof(dev), mnt, sizeof(mnt)));
+    assert(strcmp(dev, "/dev/disk5") == 0);
+    assert(strcmp(mnt, "/Volumes/交换区 1") == 0);
+
+    assert(edp_parse_hdiutil_info(sample, "cccc3333dddd4444", dev, sizeof(dev), mnt, sizeof(mnt)));
+    assert(strcmp(dev, "/dev/disk6") == 0);
+    assert(mnt[0] == '\0');
+
+    assert(!edp_parse_hdiutil_info(sample, "nonexistent9999", dev, sizeof(dev), mnt, sizeof(mnt)));
+    assert(dev[0] == '\0' && mnt[0] == '\0');
+
+    char norm[64];
+    assert(edp_normalize_candidate_disk("/dev/rdisk4", norm, sizeof(norm)));
+    assert(strcmp(norm, "/dev/rdisk4") == 0);
+    assert(edp_normalize_candidate_disk("/dev/disk12", norm, sizeof(norm)));
+    assert(strcmp(norm, "/dev/rdisk12") == 0);
+
+    assert(!edp_normalize_candidate_disk("/dev/rdisk4s1", norm, sizeof(norm)));
+    assert(!edp_normalize_candidate_disk("/dev/rdisk4;rm", norm, sizeof(norm)));
+    assert(!edp_normalize_candidate_disk("../etc", norm, sizeof(norm)));
+    assert(!edp_normalize_candidate_disk("", norm, sizeof(norm)));
+    assert(!edp_normalize_candidate_disk("/dev/disk", norm, sizeof(norm)));
+    printf("[PASS] hdiutil info parser and candidate disk validator\n");
+}
+
+static bool is_valid_utf8(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (p[0] < 0x80u) {
+            p += 1;
+        } else if (p[0] >= 0xC2u && p[0] <= 0xDFu && (p[1] & 0xC0u) == 0x80u) {
+            p += 2;
+        } else if (p[0] >= 0xE0u && p[0] <= 0xEFu &&
+                   (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u &&
+                   !(p[0] == 0xE0u && p[1] < 0xA0u) &&
+                   !(p[0] == 0xEDu && p[1] >= 0xA0u)) {
+            p += 3;
+        } else if (p[0] >= 0xF0u && p[0] <= 0xF4u &&
+                   (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u &&
+                   !(p[0] == 0xF0u && p[1] < 0x90u) &&
+                   !(p[0] == 0xF4u && p[1] >= 0x90u)) {
+            p += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_utf8_safe_truncation_and_json_escape(void) {
+    const char *zh = "挂载虚拟卷失败：资源忙\"路径\\测试\n换行\t\x01!";
+    char dst[512];
+
+    for (size_t cap = 1; cap <= 48; cap++) {
+        memset(dst, 0xAA, sizeof(dst));
+        edp_utf8_safe_copy(zh, dst, cap);
+        assert(strlen(dst) < cap);
+        assert(is_valid_utf8(dst));
+
+        memset(dst, 0xAA, sizeof(dst));
+        edp_json_escape(zh, dst, cap);
+        assert(strlen(dst) < cap);
+        assert(is_valid_utf8(dst));
+    }
+
+    /* Long 507-byte valid UTF-8 Chinese string (169 * 3 bytes) into 512-byte buffer */
+    char long_zh[600];
+    size_t pos = 0;
+    for (int i = 0; i < 180; i++) {
+        memcpy(long_zh + pos, "盘", 3);
+        pos += 3;
+    }
+    long_zh[pos] = '\0';
+    edp_json_escape(long_zh, dst, sizeof(dst));
+    assert(strlen(dst) == 510); /* 170 complete 3-byte UTF-8 chars fit in 511 bytes */
+    assert(is_valid_utf8(dst));
+
+    /* Exact 507 bytes with leading quote/backslash that would otherwise split a 3-byte char */
+    char tricky[540];
+    tricky[0] = '"';
+    for (int i = 0; i < 175; i++) {
+        memcpy(tricky + 1 + i * 3, "中", 3);
+    }
+    tricky[1 + 175 * 3] = '\0';
+    edp_json_escape(tricky, dst, sizeof(dst));
+    assert(strlen(dst) < sizeof(dst));
+    assert(dst[0] == '\\' && dst[1] == '"');
+    assert(is_valid_utf8(dst));
+
+    /* Invalid lone UTF-8 bytes replaced with '?' */
+    const char bad[] = {'A', (char)0xE7, (char)0x94, 'B', (char)0xFF, '\0'};
+    edp_utf8_safe_copy(bad, dst, sizeof(dst));
+    assert(strcmp(dst, "A??B?") == 0);
+    assert(is_valid_utf8(dst));
+    edp_json_escape(bad, dst, sizeof(dst));
+    assert(strcmp(dst, "A??B?") == 0);
+    assert(is_valid_utf8(dst));
+
+    printf("[PASS] UTF-8-safe truncation and JSON escaping\n");
+}
+
 int main(void) {
     test_aes128_nist();
     test_sm4_gmt();
@@ -332,6 +536,9 @@ int main(void) {
     test_default_pwd_and_crc();
     test_synthetic_v0206_sm4_disk();
     test_probe_variants_backup_and_pwd_fallback();
+    test_verify_disk_identity();
+    test_hdiutil_info_parser_and_candidates();
+    test_utf8_safe_truncation_and_json_escape();
     printf("All EdpEDisk core unit tests passed!\n");
     return 0;
 }

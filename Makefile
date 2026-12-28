@@ -17,6 +17,7 @@ CORE_SRCS = core/src/edp_crypto.c \
 
 HELPER_SRCS = $(CORE_SRCS) \
               core/src/edp_shadow.c \
+              core/src/edp_hdiutil_util.c \
               core/src/edp_helper_main.c
 
 SWIFT_SRCS = app/Sources/Models/USBModels.swift \
@@ -90,7 +91,7 @@ app: helper icon build
 test: build
 	$(CC) -isysroot $(SDK) -std=c11 -O2 -Wall -Wextra -Werror -Icore/include \
 		core/src/edp_crypto.c core/src/edp_disk.c core/src/edp_shadow.c \
-		core/tests/test_edp_core.c -o build/test-edp-core
+		core/src/edp_hdiutil_util.c core/tests/test_edp_core.c -o build/test-edp-core
 	./build/test-edp-core
 	@rm -f build/test-edp-core
 
