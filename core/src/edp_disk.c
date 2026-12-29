@@ -159,6 +159,7 @@ static bool try_recover_sector11_unique_id(const uint8_t *sec11,
                                            const char *usb_vid,
                                            const char *usb_pid,
                                            uint64_t disk_size_bytes,
+                                           uint32_t sec_sz,
                                            char out_uid[256]) {
     if (!sec11 || !usb_vid || !usb_pid || !usb_vid[0] || !usb_pid[0]) return false;
     if (rd_le32(sec11) != 0x424B5244u) return false; /* "DRKB" */
@@ -180,26 +181,39 @@ static bool try_recover_sector11_unique_id(const uint8_t *sec11,
         {p_up, v_lo},
     };
 
+    /* Some Windows USB drivers / legacy IOCTL_DISK_GET_DRIVE_GEOMETRY report
+     * CHS (255 heads * 63 sectors/track) cylinder-aligned DiskSize instead of
+     * the exact raw LBA capacity reported by macOS DKIOCGETBLOCKCOUNT. */
+    uint64_t size_cands[2] = {disk_size_bytes, 0};
+    int nsizes = 1;
+    uint64_t chs_unit = 255ULL * 63ULL * (uint64_t)(sec_sz ? sec_sz : 512u);
+    uint64_t chs_size = (chs_unit > 0) ? ((disk_size_bytes / chs_unit) * chs_unit) : 0;
+    if (chs_size > 0 && chs_size != disk_size_bytes) {
+        size_cands[nsizes++] = chs_size;
+    }
+
     uint8_t concat_buf[256 + 4 + 4 + 8];
     uint8_t dec[256];
 
-    for (int c = 0; c < 8; c++) {
-        memcpy(concat_buf, sec11, 256);
-        memcpy(concat_buf + 256, pairs[c][0], 4);
-        memcpy(concat_buf + 260, pairs[c][1], 4);
-        wr_le64(concat_buf + 264, disk_size_bytes);
+    for (int s = 0; s < nsizes; s++) {
+        for (int c = 0; c < 8; c++) {
+            memcpy(concat_buf, sec11, 256);
+            memcpy(concat_buf + 256, pairs[c][0], 4);
+            memcpy(concat_buf + 260, pairs[c][1], 4);
+            wr_le64(concat_buf + 264, size_cands[s]);
 
-        uint32_t crc = edp_crc32(0, concat_buf, sizeof(concat_buf));
-        uint8_t crc_le[4];
-        wr_le32(crc_le, crc);
+            uint32_t crc = edp_crc32(0, concat_buf, sizeof(concat_buf));
+            uint8_t crc_le[4];
+            wr_le32(crc_le, crc);
 
-        if (!edp_tweaked_aes_decrypt(0, sec11 + 256, 256, crc_le, 4, dec)) continue;
-        if (rd_le32(dec) == 0x424B4450u) { /* "PDKB" */
-            size_t slen = strnlen((const char *)(dec + 4), 251);
-            if (slen > 0) {
-                memcpy(out_uid, dec + 4, slen);
-                out_uid[slen] = '\0';
-                return true;
+            if (!edp_tweaked_aes_decrypt(0, sec11 + 256, 256, crc_le, 4, dec)) continue;
+            if (rd_le32(dec) == 0x424B4450u) { /* "PDKB" */
+                size_t slen = strnlen((const char *)(dec + 4), 251);
+                if (slen > 0) {
+                    memcpy(out_uid, dec + 4, slen);
+                    out_uid[slen] = '\0';
+                    return true;
+                }
             }
         }
     }
@@ -418,7 +432,7 @@ static bool try_decrypt_part_at_region(int fd,
             out_meta->diag_has_sec11_drkb = true;
         }
         char uid11[256];
-        if (try_recover_sector11_unique_id(sec11, usb_vid, usb_pid, disk_bytes, uid11)) {
+        if (try_recover_sector11_unique_id(sec11, usb_vid, usb_pid, disk_bytes, sec_sz, uid11)) {
             out_meta->diag_sec11_recovered = true;
             add_uid_with_cases(candidates, &ncand, uid11);
         }

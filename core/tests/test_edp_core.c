@@ -529,6 +529,75 @@ static void test_utf8_safe_truncation_and_json_escape(void) {
     printf("[PASS] UTF-8-safe truncation and JSON escaping\n");
 }
 
+static void test_sector11_chs_aligned_size(void) {
+    char tmpl[] = "/tmp/edp-unit-chs-XXXXXX";
+    int fd = mkstemp(tmpl);
+    assert(fd >= 0);
+
+    /* Non-CHS-aligned total size: 2 cylinders + 1000 extra sectors */
+    const uint64_t chs_unit = 255ULL * 63ULL * 512ULL; /* 8,225,280 bytes */
+    const uint64_t chs_bytes = 2ULL * chs_unit;
+    const uint64_t total_bytes = chs_bytes + 1000ULL * 512ULL;
+    assert(ftruncate(fd, (off_t)total_bytes) == 0);
+
+    uint8_t sec4[512];
+    build_synthetic_sec4(sec4, 555666777u, 12);
+    assert(pwrite(fd, sec4, 512, 4 * 512) == 512);
+
+    /* Encrypt Sector 11 ("DRKB") using the CHS-aligned size instead of total_bytes,
+     * and store a synthetic UniqueID that differs from the USB serial number. */
+    const char *uid_chs = "disk&ven_mock&prod_usb_disk";
+    uint8_t sec11[512];
+    memset(sec11, 0, sizeof(sec11));
+    memcpy(sec11, "DRKB", 4);
+    uint8_t pdkb_plain[256];
+    memset(pdkb_plain, 0, sizeof(pdkb_plain));
+    memcpy(pdkb_plain, "PDKB", 4);
+    memcpy(pdkb_plain + 4, uid_chs, strlen(uid_chs));
+
+    uint8_t concat_buf[256 + 4 + 4 + 8];
+    memcpy(concat_buf, sec11, 256);
+    memcpy(concat_buf + 256, "090c", 4);
+    memcpy(concat_buf + 260, "1000", 4);
+    put_le64(concat_buf + 264, chs_bytes);
+    uint8_t s11_crc_le[4];
+    put_le32(s11_crc_le, edp_crc32(0, concat_buf, sizeof(concat_buf)));
+    assert(edp_tweaked_aes_encrypt(0, pdkb_plain, 256, s11_crc_le, 4, sec11 + 256));
+    assert(pwrite(fd, sec11, 512, 11 * 512) == 512);
+
+    /* Encrypt Sector 12 ("EDPF") with uid_chs */
+    uint8_t sec12_plain[512];
+    memset(sec12_plain, 0, sizeof(sec12_plain));
+    memcpy(sec12_plain + 0x00, "EDPF", 4);
+    put_le32(sec12_plain + 0x0C, EDP_PART_TYPE_SHARE);
+    put_le32(sec12_plain + 0x14, 1);
+    put_le64(sec12_plain + 0x18, 64);
+    put_le32(sec12_plain + 0x20, 512);
+    put_le64(sec12_plain + 0x28, 1024ULL * 512ULL);
+    put_le32(sec12_plain + 0x30, edp_crc32(0, (const uint8_t *)"Pass1234", 8));
+    sec12_plain[0x58] = EDP_ENC_MODE_SM4_V1;
+    put_le16(sec12_plain + 0x120, (uint16_t)(0x0206u ^ 0x88u));
+
+    uint8_t uid_crc_le[4];
+    put_le32(uid_crc_le, edp_crc32(0, (const uint8_t *)uid_chs, strlen(uid_chs)));
+    uint8_t sec12_enc[512];
+    assert(edp_tweaked_aes_encrypt(0, sec12_plain, 512, uid_crc_le, 4, sec12_enc));
+    assert(pwrite(fd, sec12_enc, 512, 12 * 512) == 512);
+
+    edp_disk_meta_t meta;
+    char err[256] = {0};
+    assert(edp_probe_disk(fd, tmpl, "090c", "1000", "MOCK_USB_SERIAL_001", &meta, err, sizeof(err)));
+    assert(meta.diag_has_sec11_drkb);
+    assert(meta.diag_sec11_recovered);
+    assert(strcmp(meta.unique_id, uid_chs) == 0);
+    assert(meta.format_version == 0x0206u);
+    assert(meta.share_index == 0);
+
+    close(fd);
+    unlink(tmpl);
+    printf("[PASS] Sector 11 DRKB recovery with CHS 255x63 aligned disk size\n");
+}
+
 int main(void) {
     test_aes128_nist();
     test_sm4_gmt();
@@ -539,6 +608,7 @@ int main(void) {
     test_verify_disk_identity();
     test_hdiutil_info_parser_and_candidates();
     test_utf8_safe_truncation_and_json_escape();
+    test_sector11_chs_aligned_size();
     printf("All EdpEDisk core unit tests passed!\n");
     return 0;
 }
